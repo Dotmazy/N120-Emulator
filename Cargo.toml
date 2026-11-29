@@ -1,4 +1,10 @@
 [workspace]
-members = ["emulator", "numworks"]
+members = ["emulator", "numworks", "android"]
 default-members = ["emulator"]
 resolver = "3"
+
+[profile.android]
+inherits = "release"
+lto = "fat"
+codegen-units = 1
+panic = "abort"

@@ -18,6 +18,34 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             src: usize::from(first & 15),
         });
     }
+    if first & 0xffe0 == 0xfa80 && second & 0xf0c0 == 0xf080 {
+        let dst = usize::from((second >> 8) & 15);
+        let src = usize::from(second & 15);
+        let rn = usize::from(first & 15);
+        if matches!(dst, 13 | 15) || matches!(src, 13 | 15) || matches!(rn, 13 | 15) {
+            return None;
+        }
+        if first & 0x10 == 0 {
+            return Some(Instruction::SaturatingArithmetic {
+                dst,
+                lhs: src,
+                rhs: rn,
+                double: second & 0x10 != 0,
+                subtract: second & 0x20 != 0,
+            });
+        }
+        if rn != src {
+            return None;
+        }
+        return Some(Instruction::Adjust {
+            op: [Adjust::Rev, Adjust::Rev16, Adjust::Rbit, Adjust::Revsh]
+                [usize::from((second >> 4) & 3)],
+            dst,
+            src,
+            rotate: 0,
+            add: None,
+        });
+    }
     if matches!(first & 0xfff0, 0xfb00 | 0xfb10) && second & 0xc0 == 0 {
         let half = first & 0x10 != 0;
         let op = (second >> 4) & 3;

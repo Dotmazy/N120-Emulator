@@ -1,18 +1,26 @@
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod capture;
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod desktop;
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod desktop_host;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod desktop_runner;
-#[cfg(windows)]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 mod diagnostics;
+mod gdb;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod host_process;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod local_usb;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod projects;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod updates;
 mod usb_ip;
-#[cfg(windows)]
-mod windows_usb;
 
-// Three firmware keyboard scans at the N120's programmed scan interval.
-#[cfg(windows)]
-const SWITCH_DWELL: u64 = 8_100_000;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use numworks::SWITCH_DWELL;
 
 use std::{error::Error, fs::File, io::Read, path::Path};
 
@@ -21,6 +29,16 @@ use numworks::{Calculator, Firmware, UsbControl};
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    if first
+        .as_deref()
+        .is_some_and(|arg| arg == "--apply-n120-update")
+    {
+        return updates::apply(args);
+    }
+    if first.as_deref().is_some_and(|arg| arg == "--gdb-serve") {
+        return gdb::serve(args);
+    }
     if first.as_deref().is_some_and(|arg| arg == "--usbip-serve") {
         let internal = args
             .next()
@@ -65,7 +83,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     if first.as_deref().is_some_and(|arg| arg == "--exercise") {
         return diagnostics::exercise(args);
     }
@@ -99,6 +117,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         calc.run(Some(limit))?;
         while calc.tick().is_some() {}
+        #[cfg(feature = "performance-profile")]
+        print!("{}", stm32_emulator::perf::report());
         println!(
             "{} | PC={:#010x} | instructions={} | LCD writes={}",
             calc.status(),
@@ -131,7 +151,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    #[cfg(windows)]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if first.as_deref().is_some_and(|arg| arg == "--window-smoke") {
             let internal = args.next().map(std::path::PathBuf::from);
@@ -147,9 +167,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         desktop::open(first.map(std::path::PathBuf::from), external, false)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
-        Err("desktop frontend requires Windows; use --probe for headless execution".into())
+        Err("desktop frontend requires Windows or Linux; use --probe for headless execution".into())
     }
 }
 
@@ -178,18 +198,30 @@ fn trace_steps(calc: &mut Calculator, steps: u64) -> Result<(), Box<dyn Error>> 
 
 fn probe_usb(calc: &mut Calculator, limit: u64) -> Result<(), Box<dyn Error>> {
     calc.usb_host_attach();
-    let mut request = UsbControl::new([0x80, 6, 0, 1, 0, 0, 18, 0], Vec::new())?;
     calc.run(Some(limit))?;
+    let descriptor = probe_control(calc, [0x80, 6, 0, 1, 0, 0, 18, 0])?;
+    if descriptor.len() != 18 || descriptor[..2] != [18, 1] {
+        return Err(format!("invalid device descriptor from guest: {descriptor:02x?}").into());
+    }
+    println!("Firmware USB device descriptor {descriptor:02x?}");
+    if std::env::var_os("N120_USB_PROBE_SEQUENCE").is_some() {
+        let header = probe_control(calc, [0x80, 6, 0, 2, 0, 0, 9, 0])?;
+        if header.len() != 9 || header[..2] != [9, 2] {
+            return Err(format!("invalid firmware configuration descriptor: {header:02x?}").into());
+        }
+        let config = probe_control(calc, [0x80, 6, 0, 2, 0, 0, header[2], header[3]])?;
+        println!("Firmware USB configuration descriptor {config:02x?}");
+        probe_control(calc, [0, 5, 1, 0, 0, 0, 0, 0])?;
+        println!("Firmware completed SET_ADDRESS");
+    }
+    Ok(())
+}
+
+fn probe_control(calc: &mut Calculator, setup: [u8; 8]) -> Result<Vec<u8>, Box<dyn Error>> {
+    let mut request = UsbControl::new(setup, Vec::new())?;
     loop {
         if let std::task::Poll::Ready(result) = request.poll(calc) {
-            let descriptor = result?;
-            if descriptor.len() != 18 || descriptor[..2] != [18, 1] {
-                return Err(
-                    format!("invalid device descriptor from guest: {descriptor:02x?}").into(),
-                );
-            }
-            println!("Firmware USB device descriptor {descriptor:02x?}");
-            return Ok(());
+            return Ok(result?);
         }
         if calc.tick().is_none() {
             let read = |offset| {
@@ -197,8 +229,8 @@ fn probe_usb(calc: &mut Calculator, limit: u64) -> Result<(), Box<dyn Error>> {
                     .unwrap_or(0)
             };
             return Err(format!(
-                "firmware USB descriptor request incomplete at PC {:#010x} ({}). GINTSTS={:#010x} GINTMSK={:#010x} DCTL={:#010x} DOEPCTL0={:#010x}",
-                calc.engine().cpu().pc(), calc.status(), read(0x14), read(0x18), read(0x804), read(0xb00)
+                "firmware USB setup {setup:02x?} incomplete at {} at PC {:#010x} ({}). GINTSTS={:#010x} GINTMSK={:#010x} DCTL={:#010x} DIEPCTL0={:#010x} DIEPINT0={:#010x} DOEPCTL0={:#010x} DOEPTSIZ0={:#010x}",
+                request.stage(), calc.engine().cpu().pc(), calc.status(), read(0x14), read(0x18), read(0x804), read(0x900), read(0x908), read(0xb00), read(0xb10)
             ).into());
         }
     }

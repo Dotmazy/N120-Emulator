@@ -1,33 +1,37 @@
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
-use numworks::{BootMode, UsbPower};
-use numworks::{Calculator, DEFAULT_LCD_ID, Firmware, GammaStatus, HEIGHT, Key, LCD_IDS, WIDTH};
+use numworks::{BootMode, SessionCapture, UsbPower};
+use numworks::{
+    Calculator, DEFAULT_LCD_ID, Firmware, GammaStatus, HEIGHT, Key, KeyboardRevision, LCD_IDS,
+    WIDTH, artwork_keys as keys,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     error::Error,
     io::Write,
     net::Ipv4Addr,
-    os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 const ART_SIZE: Vec2 = Vec2::new(1160.0, 2221.0);
 const TEXTURE_UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+const SESSION_FILTER: &str = "N120 session (*.n120)\0*.n120\0\0";
 use crate::SWITCH_DWELL;
-use crate::capture::{rgb565, save_calculator_png};
+use crate::capture::{rgb565, save_lcd_png};
+use crate::desktop_host::{data_path, pick_file, settings_path};
 use crate::desktop_runner::{Machine, Runner};
+use crate::gdb::Gdb;
+use crate::local_usb::{self, LocalUsb, Update as UsbUpdate};
+use crate::projects::Project;
+use crate::updates::{self, Updates};
 use crate::usb_ip::UsbIp;
-use crate::windows_usb::{LocalUsb, SETUP_URL, Update as UsbUpdate};
 use stm32_emulator::Width;
-use windows_sys::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
-    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
-};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Binding {
@@ -188,11 +192,6 @@ impl Bindings {
     }
 }
 
-fn settings_path(name: &str) -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(|dir| PathBuf::from(dir).join("NumWorks N120 Emulator").join(name))
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DesktopTheme {
@@ -243,7 +242,7 @@ impl Appearance {
     }
 
     fn save(self) -> Result<(), Box<dyn Error>> {
-        let path = settings_path(Self::FILE).ok_or("APPDATA is unavailable")?;
+        let path = settings_path(Self::FILE).ok_or("The application directory is unavailable")?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         write_file_atomically(&path, &serde_json::to_vec_pretty(&self)?)?;
         Ok(())
@@ -255,8 +254,22 @@ pub fn open(
     external: Option<PathBuf>,
     smoke_test: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let benchmark =
-        smoke_test && internal.is_some() && std::env::var_os("N120_PACE_BENCH").is_some();
+    let bench_target = if smoke_test && internal.is_some() {
+        std::env::var("N120_PACE_BENCH")
+            .ok()
+            .map(|speed| -> Result<_, Box<dyn Error>> {
+                Ok(if speed == "unlimited" {
+                    None
+                } else {
+                    Some(speed.parse::<f64>()?)
+                })
+            })
+            .transpose()?
+    } else {
+        None
+    };
+    let benchmark = bench_target.is_some();
+    let library = !smoke_test || std::env::var_os("N120_LIBRARY_SMOKE").is_some();
     let smoke = smoke_test.then(|| SmokeTest {
         complete: Arc::new(AtomicBool::new(false)),
         deadline: Instant::now() + Duration::from_secs(45),
@@ -266,6 +279,7 @@ pub fn open(
     let app_smoke = smoke.clone();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_app_id("io.github.Dotmazy.N120Emulator")
             .with_inner_size([810.0, 780.0])
             .with_min_inner_size([600.0, 650.0]),
         ..Default::default()
@@ -296,17 +310,26 @@ pub fn open(
             let mut app = Desktop {
                 internal,
                 slot_a: external,
-                rom: settings_path("stm32h725-system-rom.bin").filter(|path| path.is_file()),
+                rom: data_path("stm32h725-system-rom.bin").filter(|path| path.is_file()),
                 skin: Some(skin),
                 respect_backlight: true,
                 pause_on_lock_up: true,
                 speed_input: "1".into(),
                 target_speed: Some(1.0),
                 smoke: app_smoke,
+                host_start: Some(Instant::now()),
                 benchmark: benchmark.then(PaceBenchmark::default),
+                project_root: library.then(|| data_path("projects")).flatten(),
                 ..Desktop::default()
             };
-            if app.internal.is_some() {
+            if library {
+                if let Some(path) = settings_path("updates.json") {
+                    app.updates.settings = updates::Settings::load(&path);
+                }
+                app.updates.startup();
+            }
+            app.pending_firmware = app.internal.is_some() && app.updates.gate_project();
+            if app.internal.is_some() && !app.pending_firmware {
                 app.load();
             }
             if !smoke_test && let Some(path) = settings_path("key-bindings.txt") {
@@ -319,7 +342,7 @@ pub fn open(
                     Err(error) => app.binding_error = Some(error.to_string()),
                 }
             }
-            if !smoke_test {
+            if library {
                 match Appearance::load() {
                     Ok(appearance) => {
                         app.appearance = appearance;
@@ -327,7 +350,13 @@ pub fn open(
                     }
                     Err(error) => app.appearance_error = Some(error.to_string()),
                 }
-                app.restore_automatic_session();
+                app.automatic_session = settings_path("automatic-session")
+                    .and_then(|path| std::fs::read(path).ok())
+                    .is_some_and(|bytes| bytes == b"1");
+                app.library_open = app.internal.is_none();
+                if app.library_open {
+                    app.refresh_projects();
+                }
             }
             if app.smoke.as_ref().is_some_and(|smoke| smoke.boot_firmware) {
                 let error = app
@@ -335,7 +364,9 @@ pub fn open(
                     .clone()
                     .unwrap_or_else(|| "failed to load firmware".into());
                 let calc = app.calc.as_mut().ok_or(error)?;
-                if !benchmark {
+                if let Some(Some(multiplier)) = bench_target {
+                    calc.set_virtual_speed(multiplier)?;
+                } else {
                     calc.set_speed(0);
                 }
                 calc.run(None)?;
@@ -371,6 +402,23 @@ struct PaceBenchmark {
     last: Option<(Instant, u64)>,
     active: Duration,
     usb_service: Duration,
+    wait_requested: Duration,
+    wait_actual: Duration,
+    ui_wait: Duration,
+    ui_work: Duration,
+    worker_lock_wait: Duration,
+    worker_ui_park: Duration,
+    ui_lock_held: Duration,
+    pending_line: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum FileDialog {
+    Firmware(usize),
+    LoadSession,
+    SaveSession,
+    ExportFlash,
+    Screenshot,
 }
 
 impl PaceBenchmark {
@@ -379,8 +427,8 @@ impl PaceBenchmark {
         let (last, last_cycles) = *self.last.get_or_insert((now, calc.cycles()));
         let window = now.duration_since(last);
         if window >= Duration::from_millis(25) {
-            eprintln!(
-                "pace,{:.6},{:.6},{:.6},{:.6},{},{:#010x},{},{:.4},{:.6}",
+            self.pending_line = Some(format!(
+                "pace,{:.6},{:.6},{:.6},{:.6},{},{:#010x},{},{:.4},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6},{:.6}",
                 now.duration_since(start).as_secs_f64(),
                 window.as_secs_f64(),
                 calc.cycles().saturating_sub(last_cycles) as f64
@@ -392,10 +440,24 @@ impl PaceBenchmark {
                 calc.pixel_writes(),
                 calc.backlight_fraction(),
                 self.usb_service.as_secs_f64(),
-            );
+                self.wait_requested.as_secs_f64(),
+                self.wait_actual.as_secs_f64(),
+                self.ui_wait.as_secs_f64(),
+                self.ui_work.as_secs_f64(),
+                self.worker_lock_wait.as_secs_f64(),
+                self.worker_ui_park.as_secs_f64(),
+                self.ui_lock_held.as_secs_f64(),
+            ));
             self.last = Some((now, calc.cycles()));
             self.active = Duration::ZERO;
             self.usb_service = Duration::ZERO;
+            self.wait_requested = Duration::ZERO;
+            self.wait_actual = Duration::ZERO;
+            self.ui_wait = Duration::ZERO;
+            self.ui_work = Duration::ZERO;
+            self.worker_lock_wait = Duration::ZERO;
+            self.worker_ui_park = Duration::ZERO;
+            self.ui_lock_held = Duration::ZERO;
         }
         now.duration_since(start) >= Duration::from_secs(6)
     }
@@ -409,10 +471,28 @@ struct Desktop {
     rom: Option<PathBuf>,
     boot_rom: bool,
     lcd_id: Option<u32>,
+    keyboard_revision: KeyboardRevision,
     calc: Option<Calculator>,
     runner: Option<Runner>,
+    file_dialog: Option<FileDialog>,
+    gdb: Option<Gdb>,
+    gdb_port: Option<String>,
     error: Option<String>,
     automatic_session: bool,
+    project_root: Option<PathBuf>,
+    updates: Updates,
+    pending_firmware: bool,
+    startup_confirmed: bool,
+    project: Option<Project>,
+    library_open: bool,
+    projects: Vec<Project>,
+    project_warnings: Vec<String>,
+    selected_project: Option<PathBuf>,
+    project_name: String,
+    confirm_delete: Option<PathBuf>,
+    last_project_save: Option<Instant>,
+    periodic_save_job: Option<JoinHandle<Result<(), String>>>,
+    project_preferences_dirty: bool,
     session_status: Option<String>,
     pixels: Vec<u16>,
     frame: Option<u64>,
@@ -432,6 +512,9 @@ struct Desktop {
     held: u64,
     address: String,
     respect_backlight: bool,
+    always_on: bool,
+    statistics: bool,
+    guest_lcd_visible: bool,
     appearance: Appearance,
     appearance_error: Option<String>,
     usb_power: UsbPower,
@@ -443,10 +526,12 @@ struct Desktop {
     pause_on_lock_up: bool,
     memory: Option<String>,
     smoke: Option<SmokeTest>,
+    host_start: Option<Instant>,
     benchmark: Option<PaceBenchmark>,
     speed_input: String,
     target_speed: Option<f64>,
     speed_sample: Option<(Instant, u64, u64)>,
+    sample_generation: Option<u64>,
     measured_speed: (f64, f64),
     display_sample: Option<(Instant, u64, u64)>,
     gui_frames: u64,
@@ -463,6 +548,7 @@ impl Desktop {
                 system_rom: optional_image(self.rom.as_deref(), 128 * 1024)?,
                 boot_system_rom: self.boot_rom,
                 lcd_id: self.lcd_id,
+                keyboard_revision: self.keyboard_revision,
             };
             Calculator::boot(&images)
         })();
@@ -483,6 +569,7 @@ impl Desktop {
                 self.display_sample = None;
                 self.display_rates = (0.0, 0.0);
                 self.stop_usb_ip();
+                self.gdb = None;
                 self.release_inputs();
                 self.calc = Some(calc);
                 self.frame = None;
@@ -664,7 +751,7 @@ impl Desktop {
                     self.measured_speed = (0.0, 0.0);
                 }
             }
-            Binding::Screenshot => self.error = save_screenshot(calc).err(),
+            Binding::Screenshot => self.file_dialog = Some(FileDialog::Screenshot),
             _ => {}
         }
     }
@@ -733,7 +820,8 @@ impl Desktop {
     fn save_bindings(&mut self) {
         self.release_inputs();
         self.binding_error = (|| {
-            let path = settings_path("key-bindings.txt").ok_or("APPDATA is unavailable")?;
+            let path = settings_path("key-bindings.txt")
+                .ok_or("The application directory is unavailable")?;
             std::fs::create_dir_all(path.parent().unwrap()).map_err(|error| error.to_string())?;
             write_file_atomically(&path, self.bindings.encode().as_bytes())
                 .map_err(|error| error.to_string())
@@ -743,8 +831,13 @@ impl Desktop {
 
     fn load_session(&mut self, path: &Path) -> Result<(), Box<dyn Error>> {
         let bytes = crate::read_image(path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
-        let mut calc = Calculator::load_session(&bytes)?;
+        self.restore_session(Calculator::load_session(&bytes)?);
+        Ok(())
+    }
+
+    fn restore_session(&mut self, mut calc: Calculator) {
         self.stop_usb_ip();
+        self.gdb = None;
         self.release_inputs();
         // Host input is transient. Release any keys that were down at capture.
         calc.release_keys();
@@ -765,78 +858,334 @@ impl Desktop {
         self.display_rates = (0.0, 0.0);
         self.calc = Some(calc);
         self.error = None;
-        Ok(())
-    }
-
-    fn restore_automatic_session(&mut self) {
-        self.automatic_session = settings_path("automatic-session")
-            .and_then(|path| std::fs::read(path).ok())
-            .is_some_and(|bytes| bytes == b"1");
-        if self.automatic_session
-            && self.internal.is_none()
-            && let Some(path) = settings_path("session.n120")
-        {
-            match path.try_exists() {
-                Ok(true) => {
-                    self.session_status = Some(match self.load_session(&path) {
-                        Ok(()) => "Restored automatic session".into(),
-                        Err(error) => format!("Automatic session could not be restored. {error}"),
-                    });
-                }
-                Ok(false) => {}
-                Err(error) => self.session_status = Some(error.to_string()),
-            }
-        }
     }
 
     fn save_automatic_session(&self) -> Result<(), Box<dyn Error>> {
         if let Some(calc) = &self.calc {
-            let path = settings_path("session.n120").ok_or("APPDATA is unavailable")?;
+            let path =
+                data_path("session.n120").ok_or("The application directory is unavailable")?;
             std::fs::create_dir_all(path.parent().unwrap())?;
             write_file_atomically(&path, &calc.save_session()?)?;
         }
         Ok(())
     }
 
+    fn save_on_leave(&mut self) -> Result<(), Box<dyn Error>> {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| project.autosave)
+        {
+            self.save_project()?;
+        } else {
+            self.finish_periodic_save();
+            self.write_project_preferences()?;
+            if self.project.is_none() && self.automatic_session {
+                self.save_automatic_session()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_project(&mut self) -> Result<(), Box<dyn Error>> {
+        // An older checkpoint must finish before this save can replace it.
+        self.finish_periodic_save();
+        let (project, session) = self.capture_project()?;
+        project.write_checkpoint(session)?;
+        self.project_preferences_dirty = false;
+        self.last_project_save = Some(Instant::now());
+        Ok(())
+    }
+
+    fn capture_project(&mut self) -> Result<(Project, Option<SessionCapture>), Box<dyn Error>> {
+        let project = self.project.as_mut().ok_or("no project is open")?;
+        project.images = [
+            self.internal.clone(),
+            self.slot_a.clone(),
+            self.slot_b.clone(),
+            self.rom.clone(),
+        ];
+        project.boot_rom = self.boot_rom;
+        project.lcd_id = self.lcd_id;
+        project.keyboard_revision = self.keyboard_revision;
+        project.respect_backlight = self.respect_backlight;
+        project.always_on = self.always_on;
+        project.statistics = self.statistics;
+        let session = self
+            .calc
+            .as_ref()
+            .map(Calculator::capture_session)
+            .transpose()?;
+        Ok((project.clone(), session))
+    }
+
+    fn start_periodic_save(&mut self) -> Result<(), Box<dyn Error>> {
+        let (project, session) = self.capture_project()?;
+        self.periodic_save_job = Some(
+            thread::Builder::new()
+                .name("N120 project checkpoint".into())
+                .spawn(move || {
+                    project
+                        .write_checkpoint(session)
+                        .map_err(|error| error.to_string())
+                })?,
+        );
+        Ok(())
+    }
+
+    fn finish_periodic_save(&mut self) {
+        if let Some(job) = self.periodic_save_job.take()
+            && let Err(error) = job
+                .join()
+                .unwrap_or_else(|_| Err("Save worker stopped.".into()))
+        {
+            self.session_status = Some(format!("Periodic project save failed. {error}"));
+        }
+    }
+
+    fn write_project_preferences(&mut self) -> Result<(), Box<dyn Error>> {
+        if self.project_preferences_dirty
+            && self.periodic_save_job.is_none()
+            && let Some(project) = &self.project
+        {
+            project.save()?;
+            self.project_preferences_dirty = false;
+        }
+        Ok(())
+    }
+
+    fn poll_periodic_save(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.periodic_save_job {
+            if !job.is_finished() {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            self.finish_periodic_save();
+            if let Err(error) = self.write_project_preferences() {
+                self.session_status =
+                    Some(format!("Project preferences could not be saved. {error}"));
+            }
+        }
+        if let Some(last) = self.last_project_save
+            && self
+                .project
+                .as_ref()
+                .is_some_and(|project| project.periodic_save)
+        {
+            let due = Duration::from_secs(60).saturating_sub(last.elapsed());
+            if due.is_zero() {
+                self.last_project_save = Some(Instant::now());
+                if let Err(error) = self.start_periodic_save() {
+                    self.session_status = Some(format!("Periodic project save failed. {error}"));
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                }
+            } else {
+                ctx.request_repaint_after(due);
+            }
+        }
+    }
+
+    fn open_project(&mut self, mut project: Project) -> Result<(), Box<dyn Error>> {
+        let session = project.session();
+        if session.try_exists()? {
+            self.load_session(&session)?;
+            // Older imports wrote a default manifest even for custom hardware.
+            if project.images.iter().all(Option::is_none)
+                && project.lcd_id.is_none()
+                && !project.boot_rom
+            {
+                project.boot_rom = self.boot_rom;
+                project.lcd_id = self.lcd_id;
+            }
+        } else {
+            self.stop_usb_ip();
+            self.gdb = None;
+            self.release_inputs();
+            self.calc = None;
+            self.usb_power = UsbPower::Disconnected;
+            self.target_speed = Some(1.0);
+            self.speed_input = "1".into();
+            self.pause_on_lock_up = true;
+        }
+        [self.internal, self.slot_a, self.slot_b, self.rom] = project.images.clone();
+        self.boot_rom = project.boot_rom;
+        self.lcd_id = project.lcd_id;
+        self.keyboard_revision = project.keyboard_revision;
+        self.respect_backlight = project.respect_backlight;
+        self.always_on = project.always_on;
+        self.statistics = project.statistics;
+        self.frame = None;
+        self.guest_lcd_visible = false;
+        self.session_status = None;
+        self.project_preferences_dirty = false;
+        self.last_project_save = Some(Instant::now());
+        self.library_open = false;
+        project.mark_opened();
+        self.error = project.save().err().map(|error| error.to_string());
+        self.project = Some(project);
+        Ok(())
+    }
+
+    fn refresh_projects(&mut self) {
+        let Some(root) = &self.project_root else {
+            self.error = Some(
+                "The application directory is unavailable. Projects could not be opened.".into(),
+            );
+            return;
+        };
+        match Project::list(root) {
+            Ok((projects, warnings)) => {
+                self.projects = projects;
+                self.project_warnings = warnings;
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn draw_library(&mut self, ui: &mut egui::Ui) {
+        ui.heading("NumWorks projects");
+        if self.projects.is_empty() {
+            ui.label("Create a project for your firmware, or import a saved session.");
+        }
+        let Some(root) = self.project_root.clone() else {
+            if let Some(error) = &self.error {
+                ui.label(error);
+            }
+            return;
+        };
+        let selected = self
+            .projects
+            .iter()
+            .find(|project| Some(&project.directory) == self.selected_project.as_ref())
+            .cloned();
+        let mut open = None;
+        egui::ScrollArea::vertical()
+            .max_height(400.0)
+            .show(ui, |ui| {
+                for project in &self.projects {
+                    let row = ui.selectable_label(
+                        Some(&project.directory) == self.selected_project.as_ref(),
+                        &project.name,
+                    );
+                    if row.clicked() {
+                        self.selected_project = Some(project.directory.clone());
+                        self.project_name = project.name.clone();
+                    }
+                    if row.double_clicked() {
+                        open = Some(project.clone());
+                    }
+                }
+            });
+        ui.add(egui::TextEdit::singleline(&mut self.project_name).hint_text("Project name"));
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let mut create = false;
+            let mut import = false;
+            ui.horizontal_wrapped(|ui| {
+                create = ui.button("Create project").clicked();
+                import = ui.button("Import session…").clicked();
+            });
+            if create {
+                open = Some(Project::create(&root, &self.project_name)?);
+            }
+            let legacy = data_path("session.n120").filter(|path| path.is_file());
+            let path = if import {
+                pick_file(false, SESSION_FILTER, "n120")?
+            } else {
+                legacy.filter(|_| ui.button("Import previous automatic session").clicked())
+            };
+            if let Some(path) = path {
+                let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
+                let name = if self.project_name.trim().is_empty() {
+                    path.file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("Imported session")
+                } else {
+                    &self.project_name
+                };
+                open = Some(Project::import(&root, name, &bytes)?);
+            }
+            if let Some(mut project) = selected {
+                let mut rename = false;
+                let mut duplicate = false;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Open").clicked() {
+                        open = Some(project.clone());
+                    }
+                    rename = ui.button("Rename").clicked();
+                    duplicate = ui.button("Duplicate").clicked();
+                    if ui.button("Delete…").clicked() {
+                        self.confirm_delete = Some(project.directory.clone());
+                    }
+                });
+                if rename {
+                    project.rename(&self.project_name)?;
+                    self.refresh_projects();
+                }
+                if duplicate {
+                    let name = if self.project_name == project.name {
+                        format!("{} copy", project.name)
+                    } else {
+                        self.project_name.clone()
+                    };
+                    let copy = project.duplicate(&root, &name)?;
+                    self.selected_project = Some(copy.directory);
+                    self.project_name = name;
+                    self.refresh_projects();
+                }
+                if self.confirm_delete.as_ref() == Some(&project.directory) {
+                    ui.label(format!(
+                        "Delete ‘{}’ and its saved calculator state?",
+                        project.name
+                    ));
+                    if ui.button("Delete project permanently").clicked() {
+                        let deleted = project.delete();
+                        self.confirm_delete = None;
+                        self.selected_project = None;
+                        self.refresh_projects();
+                        deleted?;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm_delete = None;
+                    }
+                }
+            }
+            if let Some(project) = open {
+                self.open_project(project)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
+        }
+        if let Some(error) = &self.error {
+            ui.label(error);
+        }
+        for warning in &self.project_warnings {
+            ui.label(warning);
+        }
+    }
+
     fn session_controls(&mut self, ui: &mut egui::Ui) {
         ui.collapsing("Sessions", |ui| {
-            const FORMAT: &str = "N120 session (*.n120)\0*.n120\0\0";
             if ui
                 .add_enabled(self.calc.is_some(), egui::Button::new("Save Session…"))
                 .clicked()
             {
-                let outcome = pick_file(true, FORMAT, "n120").and_then(|path| {
-                    path.map(|path| {
-                        let calc = self.calc.as_ref().unwrap();
-                        let bytes = calc.save_session().map_err(|error| error.to_string())?;
-                        write_file_atomically(&path, &bytes).map_err(|error| error.to_string())
-                    })
-                    .transpose()
-                });
-                self.session_status = match outcome {
-                    Ok(Some(())) => Some("Session saved".into()),
-                    Ok(None) => None,
-                    Err(error) => Some(error),
-                };
+                self.file_dialog = Some(FileDialog::SaveSession);
             }
             if ui.button("Load Session…").clicked() {
-                self.session_status = match pick_file(false, FORMAT, "n120") {
-                    Ok(Some(path)) => Some(match self.load_session(&path) {
-                        Ok(()) => "Session restored".into(),
-                        Err(error) => error.to_string(),
-                    }),
-                    Ok(None) => None,
-                    Err(error) => Some(error),
-                };
+                self.file_dialog = Some(FileDialog::LoadSession);
             }
             let mut automatic = self.automatic_session;
-            if ui
-                .checkbox(&mut automatic, "Automatic session saving")
-                .changed()
+            if self.project.is_none()
+                && ui
+                    .checkbox(&mut automatic, "Save a legacy session on exit")
+                    .changed()
             {
                 let result = (|| -> Result<(), Box<dyn Error>> {
-                    let path =
-                        settings_path("automatic-session").ok_or("APPDATA is unavailable")?;
+                    let path = settings_path("automatic-session")
+                        .ok_or("The application directory is unavailable")?;
                     std::fs::create_dir_all(path.parent().unwrap())?;
                     write_file_atomically(&path, if automatic { b"1" } else { b"0" })?;
                     Ok(())
@@ -855,10 +1204,19 @@ impl Desktop {
     fn controls(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         ui.heading("Firmware");
-        choose(ui, "Internal Flash", &mut self.internal, &mut self.error);
-        choose(ui, "External Slot A", &mut self.slot_a, &mut self.error);
-        choose(ui, "External Slot B", &mut self.slot_b, &mut self.error);
-        choose(ui, "System ROM", &mut self.rom, &mut self.error);
+        for (index, (name, path)) in [
+            ("Internal Flash", &mut self.internal),
+            ("External Slot A", &mut self.slot_a),
+            ("External Slot B", &mut self.slot_b),
+            ("System ROM", &mut self.rom),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if choose(ui, name, path) {
+                self.file_dialog = Some(FileDialog::Firmware(index));
+            }
+        }
         egui::ComboBox::from_label("Boot mode")
             .selected_text(if self.boot_rom {
                 "BOOT0"
@@ -878,6 +1236,25 @@ impl Desktop {
                 for id in LCD_IDS {
                     ui.selectable_value(&mut self.lcd_id, Some(id), format!("{id:06X}"));
                 }
+            });
+        egui::ComboBox::from_id_salt("keyboard_revision")
+            .selected_text(match self.keyboard_revision {
+                KeyboardRevision::Auto => "Keyboard: Auto",
+                KeyboardRevision::Original => "Keyboard: Original",
+                KeyboardRevision::Revised => "Keyboard: Revised",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.keyboard_revision, KeyboardRevision::Auto, "Auto");
+                ui.selectable_value(
+                    &mut self.keyboard_revision,
+                    KeyboardRevision::Original,
+                    "Original",
+                );
+                ui.selectable_value(
+                    &mut self.keyboard_revision,
+                    KeyboardRevision::Revised,
+                    "Revised",
+                );
             });
         if ui.button("Load firmware").clicked() {
             self.load();
@@ -965,7 +1342,7 @@ impl Desktop {
             let nominal_hz = f64::from(calc.engine().clock_hz());
             let (cycles_per_second, instructions_per_second) = self.measured_speed;
             ui.label(format!(
-                "Actual ×{:.2} / {} · {:.3} MHz effective",
+                "Actual ×{:.2} / {} · {:.3} M ticks/s",
                 cycles_per_second / nominal_hz,
                 self.target_speed
                     .map_or_else(|| "Unlimited".into(), |speed| format!("×{speed}")),
@@ -976,6 +1353,18 @@ impl Desktop {
                 calc.cycles() as f64 / nominal_hz,
                 instructions_per_second / 1e6
             ));
+            if let Some(cpu_hz) = calc.core_clock_hz() {
+                ui.label(format!(
+                    "Guest CPU clock {:.3} MHz",
+                    f64::from(cpu_hz) / 1e6
+                ));
+            }
+            if let Some(start) = self.host_start {
+                ui.label(format!(
+                    "Host elapsed {:.3} s",
+                    start.elapsed().as_secs_f64()
+                ));
+            }
             let cpu = calc.engine().cpu();
             ui.monospace(format!(
                 "PC   {:08X}\nMSP  {:08X}\nxPSR {:08X}",
@@ -993,14 +1382,7 @@ impl Desktop {
                 "NOR: {programmed} programmed bytes · {erases} erases"
             ));
             if ui.button("Save external Flash…").clicked() {
-                let result = select_file(true).and_then(|path| {
-                    if let Some(path) = path {
-                        write_file_atomically(&path, &calc.external_flash_image())
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Ok(())
-                });
-                self.error = result.err();
+                self.file_dialog = Some(FileDialog::ExportFlash);
             }
             if ui.button("Save LCD screenshot…").clicked() {
                 action = Some(Binding::Screenshot);
@@ -1058,9 +1440,9 @@ impl Desktop {
                     if local.disconnecting() {
                         ui.label("Disconnecting from this PC…");
                     } else {
-                        match local.port {
-                            Some(port) => {
-                                ui.label(format!("Connected to this PC via USB/IP port {port}"));
+                        match &local.connection {
+                            Some(connection) => {
+                                ui.label(connection.label());
                             }
                             None => {
                                 ui.label("Connecting to this PC…");
@@ -1126,10 +1508,54 @@ impl Desktop {
                 }
                 if let Some(error) = &self.usb_error {
                     ui.label(error);
-                    ui.hyperlink_to("Windows USB/IP driver setup", SETUP_URL);
+                    local_usb::setup_ui(ui);
                 }
             });
             ui.checkbox(&mut self.respect_backlight, "Respect firmware backlight");
+            if ui.checkbox(&mut self.always_on, "Always-On Display")
+                .on_hover_text("Show retained LCD pixels even while firmware blanks the panel. Guest hardware state is unchanged.")
+                .changed() {
+                self.frame = None;
+            }
+            ui.checkbox(&mut self.statistics, "Statistics overlay");
+            ui.collapsing("GDB remote debugging", |ui| {
+                if let Some(gdb) = &self.gdb {
+                    ui.label(if gdb.connected() {
+                        "Debugger connected"
+                    } else {
+                        "Waiting for GDB"
+                    });
+                    ui.monospace(gdb.address.to_string());
+                    if let Some(error) = &gdb.error {
+                        ui.label(error);
+                    }
+                    if ui.button("Stop debugger server").clicked() {
+                        calc.debug_engine_mut().clear_debug_points();
+                        calc.pause();
+                        self.gdb = None;
+                    }
+                } else {
+                    let port = self.gdb_port.get_or_insert_with(|| "3333".into());
+                    ui.horizontal(|ui| {
+                        ui.label("Local TCP port");
+                        ui.add(egui::TextEdit::singleline(port).desired_width(65.0));
+                    });
+                    if ui.button("Start debugger server").clicked() {
+                        match port.trim().parse() {
+                            Ok(port) => match Gdb::start(([127, 0, 0, 1], port).into()) {
+                                Ok(gdb) => {
+                                    self.gdb = Some(gdb);
+                                    self.error = None;
+                                }
+                                Err(error) => {
+                                    self.error = Some(format!("Could not start GDB. {error}"))
+                                }
+                            },
+                            Err(_) => self.error = Some("Enter a valid TCP port.".into()),
+                        }
+                    }
+                }
+            });
             ui.collapsing("LCD diagnostics", |ui| {
                 let lcd = calc.lcd_diagnostics();
                 ui.label(format!("N120 panel 0x{:08X}", lcd.id));
@@ -1217,10 +1643,12 @@ impl Desktop {
             && let Some(update) = calc.frame_region(self.frame, &mut self.pixels)
         {
             self.frame = Some(update.revision);
-            if !filter_changed && !update.visible && !self.texture_visible {
+            self.guest_lcd_visible = update.visible;
+            let visible = update.visible || self.always_on;
+            if !filter_changed && !visible && !self.texture_visible {
                 return;
             }
-            let pixels = if update.visible {
+            let pixels = if visible {
                 self.pixels
                     .iter()
                     .map(|&pixel| {
@@ -1242,7 +1670,7 @@ impl Desktop {
                 self.texture = Some(ctx.load_texture("N120 LCD", image, options));
             }
             self.texture_options = Some(options);
-            self.texture_visible = update.visible;
+            self.texture_visible = visible;
         }
     }
 
@@ -1272,7 +1700,7 @@ impl Desktop {
             painter.image(texture.id(), lcd, TEXTURE_UV, Color32::WHITE);
         }
         if let Some(calc) = &self.calc {
-            if self.frame.is_some() && self.respect_backlight {
+            if self.frame.is_some() && self.respect_backlight && !self.always_on {
                 let alpha = ((1.0 - calc.backlight_fraction()) * 190.0).round() as u8;
                 if alpha != 0 {
                     painter.rect_filled(lcd, 0, Color32::from_black_alpha(alpha));
@@ -1282,6 +1710,40 @@ impl Desktop {
             let led = rect(563., 25., 34., 28.).center();
             painter.circle_filled(led, 20.0 * scale, Color32::from_gray(116));
             painter.circle_filled(led, 15.0 * scale, Color32::from_rgb(red, green, blue));
+            if self.always_on && (!self.guest_lcd_visible || !calc.backlight()) {
+                painter.text(
+                    lcd.center_bottom() + Vec2::new(0.0, 6.0),
+                    egui::Align2::CENTER_TOP,
+                    "Always-On Display · firmware display is dark",
+                    egui::FontId::proportional(12.0),
+                    Color32::WHITE,
+                );
+            }
+            if self.statistics {
+                let target = self
+                    .target_speed
+                    .map_or_else(|| "Unlimited".into(), |rate| format!("×{rate}"));
+                let hz = f64::from(calc.engine().clock_hz());
+                let text = format!(
+                    "×{:.2} / {}   {:.1} M ticks/s\n{:.0} FPS   {:.0} LCD updates/s\nVirtual {:.3} s   Backlight {:.0}%",
+                    self.measured_speed.0 / hz,
+                    target,
+                    self.measured_speed.0 / 1e6,
+                    self.display_rates.1,
+                    self.display_rates.0,
+                    calc.cycles() as f64 / hz,
+                    calc.backlight_fraction() * 100.0,
+                );
+                let galley =
+                    painter.layout_no_wrap(text, egui::FontId::monospace(11.0), Color32::WHITE);
+                let origin = lcd.min + Vec2::splat(6.0);
+                painter.rect_filled(
+                    Rect::from_min_size(origin, galley.size()).expand(3.0),
+                    4,
+                    Color32::from_black_alpha(200),
+                );
+                painter.galley(origin, galley, Color32::WHITE);
+            }
         }
         let hovered = ui.ctx().pointer_hover_pos().and_then(hit);
         for (index, [x, y, width, height]) in keys() {
@@ -1301,32 +1763,126 @@ impl Desktop {
 impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.with_machine(|app| app.update_status(ctx));
+        if let Some(line) = self
+            .benchmark
+            .as_mut()
+            .and_then(|bench| bench.pending_line.take())
+        {
+            eprintln!("{line}");
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         self.with_machine(|app| app.draw(ui));
+        if let Some(dialog) = self.file_dialog.take() {
+            if let Err(error) = self.show_file_dialog(dialog) {
+                self.error = Some(error.to_string());
+            }
+            ui.ctx().request_repaint();
+        }
     }
 }
 
 impl Desktop {
+    fn show_file_dialog(&mut self, dialog: FileDialog) -> Result<(), Box<dyn Error>> {
+        self.with_machine(|app| app.release_inputs());
+        let path = match dialog {
+            FileDialog::Firmware(_) => select_file(false),
+            FileDialog::LoadSession => pick_file(false, SESSION_FILTER, "n120"),
+            FileDialog::SaveSession => pick_file(true, SESSION_FILTER, "n120"),
+            FileDialog::ExportFlash => select_file(true),
+            FileDialog::Screenshot => pick_file(true, "PNG image (*.png)\0*.png\0\0", "png"),
+        };
+        let Some(path) = path? else {
+            return Ok(());
+        };
+        match dialog {
+            FileDialog::Firmware(index) => {
+                *[
+                    &mut self.internal,
+                    &mut self.slot_a,
+                    &mut self.slot_b,
+                    &mut self.rom,
+                ][index] = Some(path);
+            }
+            FileDialog::LoadSession => {
+                let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
+                let calc = Calculator::load_session(&bytes)?;
+                self.with_machine(|app| app.restore_session(calc));
+                self.session_status = Some("Session restored".into());
+            }
+            FileDialog::SaveSession => {
+                let mut result = None;
+                self.with_machine(|app| result = app.calc.as_ref().map(Calculator::save_session));
+                if let Some(bytes) = result {
+                    write_file_atomically(&path, &bytes?)?;
+                    self.session_status = Some("Session saved".into());
+                }
+            }
+            FileDialog::ExportFlash => {
+                let mut bytes = None;
+                self.with_machine(|app| {
+                    bytes = app.calc.as_ref().map(Calculator::external_flash_image)
+                });
+                if let Some(bytes) = bytes {
+                    write_file_atomically(&path, &bytes)?;
+                }
+            }
+            FileDialog::Screenshot => {
+                let mut pixels = Vec::new();
+                self.with_machine(|app| {
+                    if let Some(calc) = &app.calc {
+                        calc.frame(None, &mut pixels);
+                    }
+                });
+                if !pixels.is_empty() {
+                    save_lcd_png(&path, &pixels)?;
+                }
+            }
+        }
+        self.error = None;
+        Ok(())
+    }
+
     fn with_machine(&mut self, update: impl FnOnce(&mut Self)) {
         let runner = self.runner.take().expect("desktop machine worker");
-        runner.access(|machine| {
+        runner.access(self.benchmark.is_some(), |machine| {
             self.calc = machine.calc.take();
             self.usb_ip = machine.usb_ip.take();
+            self.gdb = machine.gdb.take();
             if let Some(benchmark) = &mut self.benchmark {
                 benchmark.active += std::mem::take(&mut machine.execution);
                 benchmark.usb_service += std::mem::take(&mut machine.usb_service);
+                benchmark.wait_requested += std::mem::take(&mut machine.wait_requested);
+                benchmark.wait_actual += std::mem::take(&mut machine.wait_actual);
+                benchmark.ui_wait += std::mem::take(&mut machine.ui_wait);
+                benchmark.worker_lock_wait += std::mem::take(&mut machine.worker_lock_wait);
+                benchmark.worker_ui_park += runner.take_worker_ui_park();
+                benchmark.ui_lock_held += std::mem::take(&mut machine.ui_lock_held);
             }
             update(self);
             machine.calc = self.calc.take();
             machine.usb_ip = self.usb_ip.take();
+            machine.gdb = self.gdb.take();
         });
         self.runner = Some(runner);
     }
 
     fn update_status(&mut self, ctx: &egui::Context) {
         self.poll_usb(ctx);
+        self.updates.poll(ctx);
+        if self.updates.ready_to_install() {
+            if let Some(local) = &mut self.local_usb {
+                local.disconnect();
+            } else {
+                let saved = self.save_on_leave().map_err(|error| error.to_string());
+                self.updates.install(ctx, saved);
+            }
+        }
+        if self.pending_firmware && !self.updates.gate_project() {
+            self.pending_firmware = false;
+            self.load();
+        }
         if ctx.input(|input| input.viewport().close_requested())
             && let Some(local) = &mut self.local_usb
         {
@@ -1339,8 +1895,10 @@ impl Desktop {
             self.close_after_usb = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
-        if self.automatic_session && ctx.input(|input| input.viewport().close_requested()) {
-            if let Err(error) = self.save_automatic_session() {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if !self.updates.restarting()
+                && let Err(error) = self.save_on_leave()
+            {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 let message = format!("Automatic session could not be saved. {error}");
                 eprintln!("{message}");
@@ -1348,8 +1906,9 @@ impl Desktop {
             }
             return;
         }
+        self.poll_periodic_save(ctx);
         if let Some(calc) = &mut self.calc {
-            if self.usb_ip.is_some() {
+            if self.usb_ip.is_some() || self.gdb.is_some() {
                 ctx.request_repaint_after(Duration::from_millis(100));
             }
             if !calc.engine().is_running() {
@@ -1358,14 +1917,20 @@ impl Desktop {
                 return;
             }
             ctx.request_repaint_after(Duration::from_millis(16));
+            if self.sample_generation != Some(calc.reset_generation()) {
+                self.sample_generation = Some(calc.reset_generation());
+                self.speed_sample = None;
+                self.display_sample = None;
+                self.measured_speed = (0.0, 0.0);
+            }
             let now = Instant::now();
-            if let Some(benchmark) = &mut self.benchmark {
-                if benchmark.sample(calc, now) {
-                    if let Some(smoke) = &self.smoke {
-                        smoke.complete.store(true, Ordering::Relaxed);
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            if let Some(benchmark) = &mut self.benchmark
+                && benchmark.sample(calc, now)
+            {
+                if let Some(smoke) = &self.smoke {
+                    smoke.complete.store(true, Ordering::Relaxed);
                 }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             let cycles = calc.cycles();
             let executed = calc.engine().executed();
@@ -1393,19 +1958,19 @@ impl Desktop {
         let (imported, bridge_error) = self.usb_ip.as_ref().map_or((false, None), UsbIp::status);
         loop {
             match local.updates.try_recv() {
-                Ok(UsbUpdate::Attached(port)) => local.port = Some(port),
+                Ok(UsbUpdate::Attached(connection)) => local.connection = Some(connection),
                 Ok(UsbUpdate::Finished(result)) => {
                     self.usb_error = bridge_error.or_else(|| result.err());
                     break;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    if local.port.is_some() && !imported {
+                    if local.connection.is_some() && !imported {
                         local.disconnect();
                     }
                     return;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.usb_error = Some("Windows USB/IP importer stopped unexpectedly.".into());
+                    self.usb_error = Some("The local USB/IP importer stopped unexpectedly.".into());
                     break;
                 }
             }
@@ -1415,6 +1980,75 @@ impl Desktop {
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
+        let begin = self.benchmark.as_ref().map(|_| Instant::now());
+        if !self.startup_confirmed {
+            updates::confirm_started();
+            self.startup_confirmed = true;
+        }
+        if self.project_root.is_some() {
+            self.updates
+                .ui(ui, settings_path("updates.json").as_deref());
+        }
+        if self.library_open {
+            ui.add_enabled_ui(!self.updates.gate_project(), |ui| self.draw_library(ui));
+            self.draw_smoke(ui);
+            return;
+        }
+        if self.pending_firmware {
+            ui.label("Checking for application updates…");
+            return;
+        }
+        if self.project_root.is_some() {
+            let mut back = false;
+            ui.horizontal(|ui| {
+                back = ui.button("Projects").clicked();
+                if let Some(project) = &self.project {
+                    ui.strong(&project.name);
+                    if ui.button("Save project").clicked() {
+                        self.session_status = Some(match self.save_project() {
+                            Ok(()) => "Project saved".into(),
+                            Err(error) => error.to_string(),
+                        });
+                    }
+                }
+            });
+            if let Some(project) = &mut self.project {
+                let changed = ui
+                    .horizontal_wrapped(|ui| {
+                        let changed = ui.checkbox(&mut project.autosave, "Save on exit").changed()
+                            | ui.checkbox(&mut project.periodic_save, "Save every minute")
+                                .changed();
+                        if let Some(status) = &self.session_status {
+                            ui.label(status);
+                        }
+                        changed
+                    })
+                    .inner;
+                if changed {
+                    self.project_preferences_dirty = true;
+                    if let Err(error) = self.write_project_preferences() {
+                        self.session_status = Some(error.to_string());
+                    }
+                }
+            }
+            if back {
+                match self.save_on_leave() {
+                    Ok(()) => {
+                        self.stop_usb_ip();
+                        self.gdb = None;
+                        self.release_inputs();
+                        self.calc = None;
+                        self.frame = None;
+                        self.project = None;
+                        self.library_open = true;
+                        self.refresh_projects();
+                        return;
+                    }
+                    Err(error) => self.error = Some(error.to_string()),
+                }
+            }
+            ui.separator();
+        }
         self.gui_frames = self.gui_frames.wrapping_add(1);
         if let Some(calc) = &self.calc {
             let now = Instant::now();
@@ -1440,12 +2074,20 @@ impl Desktop {
                 egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
             });
         egui::CentralPanel::default().show(ui, |ui| self.calculator(ui));
+        if let (Some(begin), Some(benchmark)) = (begin, &mut self.benchmark) {
+            benchmark.ui_work += begin.elapsed();
+        }
+        self.draw_smoke(ui);
+    }
+
+    fn draw_smoke(&mut self, ui: &mut egui::Ui) {
         if let Some(smoke) = &mut self.smoke {
-            let ready = !smoke.boot_firmware
-                || (self.texture.is_some()
-                    && self.calc.as_ref().is_some_and(|calc| {
-                        calc.pixel_writes() >= (WIDTH * HEIGHT) as u64 && calc.backlight()
-                    }));
+            let ready = !self.updates.gate_project()
+                && (!smoke.boot_firmware
+                    || (self.texture.is_some()
+                        && self.calc.as_ref().is_some_and(|calc| {
+                            calc.pixel_writes() >= (WIDTH * HEIGHT) as u64 && calc.backlight()
+                        })));
             if ready {
                 smoke.render_count = smoke.render_count.saturating_add(1);
             }
@@ -1459,7 +2101,7 @@ impl Desktop {
                 })
             {
                 if let Some(calc) = &self.calc {
-                    eprintln!("Windows firmware smoke: {}", calc.status());
+                    eprintln!("Desktop firmware smoke: {}", calc.status());
                 }
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
@@ -1473,18 +2115,10 @@ fn optional_image(path: Option<&Path>, max: usize) -> Result<Vec<u8>, Box<dyn Er
     path.map_or_else(|| Ok(Vec::new()), |path| crate::read_image(path, max))
 }
 
-fn choose(ui: &mut egui::Ui, name: &str, path: &mut Option<PathBuf>, error: &mut Option<String>) {
+fn choose(ui: &mut egui::Ui, name: &str, path: &mut Option<PathBuf>) -> bool {
+    let mut select = false;
     ui.horizontal(|ui| {
-        if ui.button(name).clicked() {
-            match select_file(false) {
-                Ok(Some(selected)) => {
-                    *path = Some(selected);
-                    *error = None;
-                }
-                Ok(None) => {}
-                Err(message) => *error = Some(message),
-            }
-        }
+        select = ui.button(name).clicked();
         if path.is_some() && ui.small_button("Clear").clicked() {
             *path = None;
         }
@@ -1494,6 +2128,7 @@ fn choose(ui: &mut egui::Ui, name: &str, path: &mut Option<PathBuf>, error: &mut
             egui::RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).small(),
         );
     }
+    select
 }
 
 fn select_file(save: bool) -> Result<Option<PathBuf>, String> {
@@ -1518,56 +2153,7 @@ fn lcd_texture_options(smooth: bool, physical_size: Vec2) -> egui::TextureOption
     }
 }
 
-fn save_screenshot(calc: &Calculator) -> Result<(), String> {
-    let Some(path) = pick_file(true, "PNG image (*.png)\0*.png\0\0", "png")? else {
-        return Ok(());
-    };
-    save_calculator_png(calc, &path).map_err(|error| error.to_string())
-}
-
-fn pick_file(save: bool, filter: &str, extension: &str) -> Result<Option<PathBuf>, String> {
-    let mut path = vec![0u16; 32768];
-    let filter: Vec<u16> = filter.encode_utf16().collect();
-    let extension: Vec<u16> = extension.encode_utf16().chain([0]).collect();
-    let mut dialog = OPENFILENAMEW {
-        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        lpstrFilter: filter.as_ptr(),
-        lpstrFile: path.as_mut_ptr(),
-        nMaxFile: path.len() as u32,
-        lpstrDefExt: extension.as_ptr(),
-        Flags: OFN_PATHMUSTEXIST
-            | OFN_NOCHANGEDIR
-            | if save {
-                OFN_OVERWRITEPROMPT
-            } else {
-                OFN_FILEMUSTEXIST
-            },
-        ..Default::default()
-    };
-    // The dialog borrows the live filter and path buffers for this synchronous call.
-    unsafe {
-        let success = if save {
-            GetSaveFileNameW(&mut dialog)
-        } else {
-            GetOpenFileNameW(&mut dialog)
-        };
-        if success == 0 {
-            let error = CommDlgExtendedError();
-            return if error == 0 {
-                Ok(None)
-            } else {
-                Err(format!("Windows file picker error {error:#x}"))
-            };
-        }
-    }
-    let len = path
-        .iter()
-        .position(|&character| character == 0)
-        .unwrap_or(path.len());
-    Ok(Some(std::ffi::OsString::from_wide(&path[..len]).into()))
-}
-
-fn write_file_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_file_atomically(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::AtomicU64;
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let (temp, mut file) = loop {
@@ -1641,65 +2227,7 @@ fn text_keys(character: char) -> Vec<u8> {
 }
 
 fn hit_key(point: Pos2) -> Option<u8> {
-    let pad = Rect::from_min_max(Pos2::new(119.0, 872.0), Pos2::new(435.0, 1188.0));
-    if pad.contains(point) {
-        let delta = point - Pos2::new(277.0, 1030.0);
-        if delta.length_sq() <= 18.0 * 18.0 {
-            return None;
-        }
-        return Some(if delta.x.abs() > delta.y.abs() {
-            if delta.x < 0.0 { 0 } else { 3 }
-        } else if delta.y < 0.0 {
-            1
-        } else {
-            2
-        });
-    }
-    keys()
-        .filter(|(index, _)| *index >= 4)
-        .find(|(_, [x, y, w, h])| {
-            Rect::from_min_size(Pos2::new(*x, *y), Vec2::new(*w, *h))
-                .expand2(Vec2::new(9.0, 12.0))
-                .contains(point)
-        })
-        .map(|(index, _)| index)
-}
-
-fn keys() -> impl Iterator<Item = (u8, [f32; 4])> {
-    let navigation = [
-        (0, [133., 982., 112., 94.]),
-        (1, [229., 890., 96., 112.]),
-        (2, [229., 1058., 96., 112.]),
-        (3, [309., 982., 112., 94.]),
-        (6, [503., 907., 158., 103.]),
-        (8, [503., 1043., 158., 105.]),
-        (4, [751., 967., 122., 122.]),
-        (5, [903., 967., 122., 122.]),
-    ];
-    navigation
-        .into_iter()
-        .chain((0..18).map(|i| {
-            (
-                12 + i as u8,
-                [
-                    135. + (i % 6) as f32 * 153.,
-                    1213. + (i / 6) as f32 * 122.,
-                    126.,
-                    86.,
-                ],
-            )
-        }))
-        .chain((0..20).map(|i| {
-            (
-                30 + (i / 5 * 6 + i % 5) as u8,
-                [
-                    136. + (i % 5) as f32 * 184.5,
-                    1584. + (i / 5) as f32 * 137.,
-                    151.,
-                    102.,
-                ],
-            )
-        }))
+    Key::from_artwork(point.x, point.y).map(Key::index)
 }
 
 #[cfg(test)]
@@ -1780,7 +2308,9 @@ mod tests {
         let path = std::env::current_exe()
             .unwrap()
             .with_file_name(format!("n120-lcd-test-{}.png", std::process::id()));
-        save_calculator_png(desktop.calc.as_ref().unwrap(), &path).unwrap();
+        let mut pixels = Vec::new();
+        desktop.calc.as_ref().unwrap().frame(None, &mut pixels);
+        save_lcd_png(&path, &pixels).unwrap();
         let png = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         let captured = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
@@ -1813,6 +2343,175 @@ mod tests {
         let result = std::fs::read(&path).unwrap();
         std::fs::remove_file(path).unwrap();
         assert_eq!(result, b"new session");
+    }
+
+    #[test]
+    fn periodic_checkpoint_preserves_newer_preferences_and_manual_save() {
+        let root = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("n120-project-checkpoint-{}", std::process::id()));
+        let mut project = Project::create(&root, "Periodic save").unwrap();
+        project.periodic_save = true;
+        let calc = Calculator::boot(&Firmware {
+            internal: vec![0, 0, 5, 36, 9, 0, 0, 8, 0xfe, 0xe7],
+            ..Firmware::default()
+        })
+        .unwrap();
+        let mut desktop = Desktop {
+            calc: Some(calc),
+            project: Some(project.clone()),
+            last_project_save: Some(Instant::now() - Duration::from_secs(61)),
+            ..Desktop::default()
+        };
+        let ctx = egui::Context::default();
+        desktop.poll_periodic_save(&ctx);
+        assert!(desktop.periodic_save_job.is_some());
+
+        let ram = 0x2400_0100;
+        desktop
+            .calc
+            .as_mut()
+            .unwrap()
+            .debug_engine_mut()
+            .bus_mut()
+            .write(ram, Width::Word, 41)
+            .unwrap();
+        desktop.project.as_mut().unwrap().autosave = false;
+        desktop.project_preferences_dirty = true;
+        desktop.write_project_preferences().unwrap();
+        assert!(desktop.project_preferences_dirty);
+        desktop.finish_periodic_save();
+        desktop.write_project_preferences().unwrap();
+        assert!(!Project::list(&root).unwrap().0[0].autosave);
+        let checkpoint =
+            Calculator::load_session(&std::fs::read(project.session()).unwrap()).unwrap();
+        assert_eq!(checkpoint.read_memory(ram, Width::Word).unwrap(), 0);
+
+        desktop.start_periodic_save().unwrap();
+        desktop
+            .calc
+            .as_mut()
+            .unwrap()
+            .debug_engine_mut()
+            .bus_mut()
+            .write(ram, Width::Word, 42)
+            .unwrap();
+        desktop.save_project().unwrap();
+        assert!(desktop.periodic_save_job.is_none());
+        let loaded = Calculator::load_session(&std::fs::read(project.session()).unwrap()).unwrap();
+        assert_eq!(loaded.read_memory(ram, Width::Word).unwrap(), 42);
+        project.delete().unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "release benchmark with stock firmware in N120_PROJECT_BENCH_FIRMWARE"]
+    fn benchmark_periodic_project_checkpoint() {
+        let fixture = PathBuf::from(std::env::var_os("N120_PROJECT_BENCH_FIRMWARE").unwrap());
+        let root = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("n120-checkpoint-benchmark-{}", std::process::id()));
+        let project = Project::create(&root, "Checkpoint benchmark").unwrap();
+        let mut calc = Calculator::boot(&Firmware {
+            internal: std::fs::read(fixture.join("internal.bin")).unwrap(),
+            slot_a: std::fs::read(fixture.join("external.bin")).unwrap(),
+            ..Firmware::default()
+        })
+        .unwrap();
+        calc.set_speed(0);
+        calc.run(Some(10_000_000)).unwrap();
+        while calc.tick().is_some() {}
+        let mut desktop = Desktop {
+            calc: Some(calc),
+            project: Some(project.clone()),
+            ..Desktop::default()
+        };
+        println!("checkpoint,trial,mode,machine_ms,total_ms");
+        for trial in 1..=5 {
+            let modes = if trial % 2 == 1 {
+                ["synchronous", "background"]
+            } else {
+                ["background", "synchronous"]
+            };
+            let mut previous = None;
+            for mode in modes {
+                let start = Instant::now();
+                let machine_time = if mode == "synchronous" {
+                    desktop.save_project().unwrap();
+                    start.elapsed()
+                } else {
+                    desktop.start_periodic_save().unwrap();
+                    let capture = start.elapsed();
+                    desktop.finish_periodic_save();
+                    assert!(desktop.session_status.is_none());
+                    capture
+                };
+                let total = start.elapsed();
+                let saved = std::fs::read(project.session()).unwrap();
+                assert!(saved.len() > 8 * 1024 * 1024);
+                if let Some(first) = previous.take() {
+                    assert!(saved == first);
+                } else {
+                    previous = Some(saved);
+                }
+                println!(
+                    "checkpoint,{trial},{mode},{:.3},{:.3}",
+                    machine_time.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0
+                );
+            }
+        }
+        project.delete().unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn project_restores_saved_hardware_choices_with_a_running_session() {
+        let root = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("n120-project-hardware-{}", std::process::id()));
+        let project = Project::create(&root, "Hardware choices").unwrap();
+        let running_lcd = LCD_IDS
+            .into_iter()
+            .find(|id| *id != DEFAULT_LCD_ID)
+            .unwrap();
+        let calc = Calculator::boot(&Firmware {
+            internal: vec![0, 0, 5, 36, 9, 0, 0, 8, 0xfe, 0xe7],
+            lcd_id: Some(running_lcd),
+            ..Firmware::default()
+        })
+        .unwrap();
+        let lcd_id = DEFAULT_LCD_ID;
+        let mut desktop = Desktop {
+            calc: Some(calc),
+            project: Some(project),
+            boot_rom: true,
+            lcd_id: Some(lcd_id),
+            ..Desktop::default()
+        };
+        desktop.calc.as_mut().unwrap().run(None).unwrap();
+        desktop.save_project().unwrap();
+        let mut saved = Project::list(&root).unwrap().0.pop().unwrap();
+        let mut restored = Desktop::default();
+        restored.open_project(saved.clone()).unwrap();
+
+        assert!(restored.boot_rom);
+        assert_eq!(restored.lcd_id, Some(lcd_id));
+        let resumed = restored.calc.as_ref().unwrap();
+        assert!(resumed.engine().is_running());
+        assert_eq!(resumed.boot_mode(), BootMode::Normal);
+        assert_eq!(resumed.lcd_diagnostics().id, running_lcd);
+
+        // Older imported manifests did not capture hardware preferences.
+        saved.boot_rom = false;
+        saved.lcd_id = None;
+        saved.save().unwrap();
+        restored.open_project(saved.clone()).unwrap();
+        let migrated = Project::list(&root).unwrap().0.pop().unwrap();
+        migrated.delete().unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(migrated.lcd_id, Some(running_lcd));
+        assert_eq!(restored.lcd_id, Some(running_lcd));
     }
 
     #[test]

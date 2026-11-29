@@ -8,13 +8,14 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use stm32_emulator::{
-    memory::InterruptLines,
+    memory::{InstructionClock, InterruptLines},
     peripherals::Device,
     snapshot::{self, SnapshotError},
 };
 
 const IRQ: u8 = 77;
 const RXFLVL: u32 = 1 << 4;
+const DMA_ENABLE: u32 = 1 << 5;
 const USBRST: u32 = 1 << 12;
 const ENUMDNE: u32 = 1 << 13;
 const IEPINT: u32 = 1 << 18;
@@ -32,6 +33,7 @@ const SETUP_DONE: u32 = 1 << 3;
 const IN_NAK_EFFECTIVE: u32 = 1 << 6;
 const FIFO_EMPTY: u32 = 1 << 7;
 const TX_FIFO_NUMBER: u32 = 31 << 6;
+const RESET_TICKS: u64 = 640_000; // 10 ms on the board's 64 MHz time base.
 const ENDPOINTS: usize = 16;
 
 fn ep_register(endpoint: u8, input: bool) -> u32 {
@@ -90,6 +92,17 @@ impl UsbControl {
         })
     }
 
+    pub fn stage(&self) -> &'static str {
+        match self.stage {
+            ControlStage::Setup => "SETUP",
+            ControlStage::DataIn => "DATA IN",
+            ControlStage::DataOut => "DATA OUT",
+            ControlStage::StatusIn => "STATUS IN",
+            ControlStage::StatusOut => "STATUS OUT",
+            ControlStage::Done => "complete",
+        }
+    }
+
     pub fn poll(&mut self, calc: &mut crate::Calculator) -> Poll<Result<Vec<u8>, &'static str>> {
         use ControlStage::*;
         let packet = match self.stage {
@@ -126,7 +139,7 @@ impl UsbControl {
                 UsbPacket::Stall => UsbPacket::Stall,
                 UsbPacket::Disconnected => UsbPacket::Disconnected,
             },
-            StatusOut => calc.usb_write_out(&[]),
+            StatusOut => calc.usb_status_out(),
             Done => return Poll::Ready(Err("USB control transfer already completed")),
         };
         match packet {
@@ -188,7 +201,12 @@ struct Controller {
     regs: Registers,
     host: bool,
     needs_bus_reset: bool,
+    reset_started: Option<u64>,
+    setup_seen: bool,
+    control_out_remaining: usize,
+    clock: InstructionClock,
     irq: InterruptLines,
+    trace_registers: bool,
 }
 
 impl Controller {
@@ -198,6 +216,10 @@ impl Controller {
 
     fn ready(&self) -> bool {
         self.host && self.value(0x804) & DISCONNECT == 0
+    }
+
+    fn slave_receive_fifo_configured(&self) -> bool {
+        self.value(8) & DMA_ENABLE == 0 && self.value(0x24) & 0xffff >= 2
     }
 
     fn global_status(&self) -> u32 {
@@ -295,14 +317,22 @@ impl Controller {
         }
     }
 
-    fn start_bus_reset_if_ready(&mut self) {
-        if self.needs_bus_reset
-            && self.ready()
-            && self.value(8) & 1 != 0
-            && self.value(0x18) & USBRST != 0
-        {
+    fn service_bus_reset(&mut self) {
+        let now = self.clock.ticks();
+        if self.needs_bus_reset && self.ready() {
             self.needs_bus_reset = false;
+            self.reset_started = Some(now);
+            self.setup_seen = false;
+            self.control_out_remaining = 0;
             self.regs.status |= USBRST;
+            self.update_irq();
+        }
+        if self
+            .reset_started
+            .is_some_and(|start| now.wrapping_sub(start) >= RESET_TICKS)
+        {
+            self.reset_started = None;
+            self.regs.status |= ENUMDNE;
             self.update_irq();
         }
     }
@@ -331,6 +361,9 @@ impl Controller {
         self.regs.in_events.fill(0);
         self.regs.out_events.fill(0);
         self.regs.status &= !(USBRST | ENUMDNE);
+        self.reset_started = None;
+        self.setup_seen = false;
+        self.control_out_remaining = 0;
     }
 }
 
@@ -346,12 +379,17 @@ fn packet_mask(ep: u8) -> u32 {
 pub(crate) struct Usb(Arc<Mutex<Controller>>);
 
 impl Usb {
-    pub fn new(irq: InterruptLines) -> Self {
+    pub fn new(irq: InterruptLines, clock: InstructionClock) -> Self {
         Self(Arc::new(Mutex::new(Controller {
             regs: Registers::default(),
             host: false,
             needs_bus_reset: false,
+            reset_started: None,
+            setup_seen: false,
+            control_out_remaining: 0,
+            clock,
             irq,
+            trace_registers: std::env::var_os("N120_USB_REG_TRACE").is_some(),
         })))
     }
 
@@ -370,7 +408,7 @@ impl Usb {
             usb.host = true;
             usb.clear_host_packets();
             usb.needs_bus_reset = true;
-            usb.start_bus_reset_if_ready();
+            usb.service_bus_reset();
         }
     }
 
@@ -390,6 +428,7 @@ impl Usb {
         usb.regs.transmit_fifo[0].clear();
         usb.regs.in_events[0] = 0;
         usb.regs.out_events[0] = 0;
+        usb.control_out_remaining = 0;
         let control = usb.value(0x900) & !ENABLE;
         usb.regs.values.insert(0x900, control);
     }
@@ -399,30 +438,47 @@ impl Usb {
         if !usb.host {
             return UsbPacket::Disconnected;
         }
-        usb.start_bus_reset_if_ready();
-        // Non-DMA firmware arms SETUP reception by setting DOEPTSIZ0.STUPCNT
-        // without necessarily setting DOEPCTL0.EPENA.
-        let setup_armed = usb.value(0xb10) & (3 << 29) != 0 || usb.value(0xb00) & ENABLE != 0;
+        usb.service_bus_reset();
+        // In slave mode the initialized RX FIFO accepts SETUP packets even
+        // after the firmware clears DOEPTSIZ0 while flushing a transfer.
+        let setup_armed = (usb.setup_seen && usb.slave_receive_fifo_configured())
+            || usb.value(0xb10) & (3 << 29) != 0
+            || usb.value(0xb00) & ENABLE != 0;
         if usb.needs_bus_reset
             || !usb.ready()
-            || usb.regs.status & (USBRST | ENUMDNE) != 0
+            || usb.reset_started.is_some()
+            || usb.regs.status & ENUMDNE != 0
             || !setup_armed
             || !usb.regs.receive_status.is_empty()
         {
             return UsbPacket::Nak;
         }
+        usb.setup_seen = true;
+        usb.control_out_remaining = if setup[0] & 0x80 == 0 && usb.slave_receive_fifo_configured() {
+            usize::from(u16::from_le_bytes([setup[6], setup[7]]))
+        } else {
+            0
+        };
         for address in [0x900, 0xb00] {
             let clear = if address == 0x900 {
                 STALL | ENABLE
             } else {
                 STALL
             };
-            let control = usb.value(address) & !clear;
+            let mut control = usb.value(address) & !clear;
+            if address == 0xb00 {
+                control |= NAK_STATUS;
+            }
             usb.regs.values.insert(address, control);
         }
         usb.regs.transmit_fifo[0].clear();
         usb.regs.in_events[0] = 0;
-        usb.regs.out_events[0] = SETUP_DONE;
+        // In slave mode STUP follows the guest's pop of the setup-complete status.
+        usb.regs.out_events[0] = if usb.value(8) & DMA_ENABLE == 0 {
+            0
+        } else {
+            SETUP_DONE
+        };
         usb.receive(0, &setup, 6, Some(4));
         UsbPacket::Ack(())
     }
@@ -442,6 +498,12 @@ impl Usb {
         }
         if control & STALL != 0 {
             return UsbPacket::Stall;
+        }
+        // The guest can prepare the next control packet in its completion
+        // handler before clearing XFRC. Keep its completion separate so
+        // clearing the previous XFRC cannot also clear the new one.
+        if ep == 0 && usb.regs.in_events[0] & COMPLETE != 0 {
+            return UsbPacket::Nak;
         }
         let size = usb.value(register + 0x10);
         let packets = (size & packet_mask(ep)) >> 19;
@@ -471,6 +533,14 @@ impl Usb {
     }
 
     pub fn write_out(&self, ep: u8, data: &[u8]) -> UsbPacket<()> {
+        self.receive_out(ep, data, false)
+    }
+
+    pub fn status_out(&self) -> UsbPacket<()> {
+        self.receive_out(0, &[], true)
+    }
+
+    fn receive_out(&self, ep: u8, data: &[u8], status_stage: bool) -> UsbPacket<()> {
         if ep as usize >= ENDPOINTS {
             return UsbPacket::Stall;
         }
@@ -489,29 +559,54 @@ impl Usb {
         let size = usb.value(register + 0x10);
         let packets = (size & packet_mask(ep)) >> 19;
         let max_packet = packet_size(ep, control);
-        if control & (ENABLE | NAK_STATUS) != ENABLE
-            || packets == 0
+        let armed = control & ENABLE != 0 && packets != 0;
+        // PIO firmware can acknowledge the current control-write data with
+        // CNAK after flushing DOEPTSIZ0. Use the accepted SETUP's data length
+        // for that transfer. Nonzero endpoints require a programmed size.
+        let slave_control_data = ep == 0
+            && !status_stage
+            && !armed
+            && usb.control_out_remaining != 0
+            && usb.slave_receive_fifo_configured();
+        if control & NAK_STATUS != 0
+            || (!status_stage && !armed && !slave_control_data)
             || max_packet == 0
             || !usb.regs.receive_status.is_empty()
         {
             return UsbPacket::Nak;
         }
-        let remaining = (size & transfer_mask(ep)) as usize;
+        let remaining = if slave_control_data {
+            usb.control_out_remaining
+        } else {
+            (size & transfer_mask(ep)) as usize
+        };
         if data.len() > remaining.min(max_packet) {
             return UsbPacket::Stall;
         }
-        let complete = packets == 1 || data.len() < max_packet || data.len() == remaining;
+        let complete = status_stage
+            || (!slave_control_data && packets == 1)
+            || data.len() < max_packet
+            || data.len() == remaining;
         if complete {
             usb.regs.values.insert(register, control & !ENABLE);
             usb.regs.out_events[ep as usize] |= COMPLETE;
         }
-        let packets_left = if complete { 0 } else { packets - 1 };
-        usb.regs.values.insert(
-            register + 0x10,
-            (size & !(packet_mask(ep) | transfer_mask(ep)))
-                | (packets_left << 19)
-                | (remaining - data.len()) as u32,
-        );
+        if ep == 0 && !status_stage {
+            usb.control_out_remaining = if data.len() < max_packet {
+                0
+            } else {
+                usb.control_out_remaining.saturating_sub(data.len())
+            };
+        }
+        if !slave_control_data {
+            let packets_left = if complete { 0 } else { packets - 1 };
+            usb.regs.values.insert(
+                register + 0x10,
+                (size & !(packet_mask(ep) | transfer_mask(ep)))
+                    | (packets_left << 19)
+                    | (remaining - data.len()) as u32,
+            );
+        }
         usb.receive(ep, data, 2, complete.then_some(3));
         UsbPacket::Ack(())
     }
@@ -542,9 +637,30 @@ impl Device for Usb {
         }
         match offset {
             0x10 => (1 << 31) | usb.value(0x10),
-            0x14 => usb.global_status(),
+            0x14 => {
+                usb.service_bus_reset();
+                usb.global_status()
+            }
             0x1c => usb.regs.receive_status.front().copied().unwrap_or(0),
-            0x20 => usb.regs.receive_status.pop_front().unwrap_or(0),
+            0x20 | 0x1000 => {
+                let value = if offset == 0x20 {
+                    usb.regs.receive_status.pop_front()
+                } else {
+                    usb.regs.receive_fifo.pop_front()
+                }
+                .unwrap_or(0);
+                if offset == 0x20 && value == 4 << 17 && usb.value(8) & DMA_ENABLE == 0 {
+                    usb.regs.out_events[0] |= SETUP_DONE;
+                    usb.update_irq();
+                }
+                if usb.trace_registers {
+                    eprintln!(
+                        "USB read cycle={} offset={offset:#05x} value={value:08x}",
+                        usb.clock.ticks()
+                    );
+                }
+                value
+            }
             0x808 => {
                 if usb.ready() {
                     3 << 1
@@ -553,7 +669,6 @@ impl Device for Usb {
                 }
             } // Internal full-speed PHY.
             0x818 => usb.active_endpoints(),
-            0x1000 => usb.regs.receive_fifo.pop_front().unwrap_or(0),
             _ => usb.value(offset),
         }
     }
@@ -562,6 +677,17 @@ impl Device for Usb {
         let mut usb = self.0.lock().unwrap();
         let bits = value & mask;
         let merged = (usb.value(offset) & !mask) | bits;
+        if usb.trace_registers
+            && matches!(
+                offset,
+                0x10 | 0x14 | 0x18 | 0x800 | 0x804 | 0x900 | 0x910 | 0xb00 | 0xb10
+            )
+        {
+            eprintln!(
+                "USB register cycle={} offset={offset:#05x} value={merged:08x}",
+                usb.clock.ticks()
+            );
+        }
         if (0x900..0xd00).contains(&offset) && offset & 0x1f == 0 {
             usb.write_endpoint_control(offset, bits, merged);
             usb.update_irq();
@@ -586,6 +712,7 @@ impl Device for Usb {
                     usb.regs = Registers::default();
                     usb.regs.values.insert(0x0c, config);
                     usb.regs.values.insert(0x38, power);
+                    usb.reset_started = None;
                     if usb.host {
                         usb.needs_bus_reset = true;
                     }
@@ -607,11 +734,7 @@ impl Device for Usb {
                 }
             }
             0x14 => {
-                let reset_serviced = usb.regs.status & bits & USBRST != 0;
                 usb.regs.status &= !bits;
-                if reset_serviced && usb.host {
-                    usb.regs.status |= ENUMDNE;
-                }
             }
             0x1000..=0x10fff => {
                 let fifo = ((offset >> 12) - 1) as usize;
@@ -651,6 +774,7 @@ impl Device for Usb {
         let mut usb = self.0.lock().unwrap();
         usb.host = false;
         usb.needs_bus_reset = false;
+        usb.reset_started = None;
         usb.regs = Registers::default();
     }
 
@@ -691,6 +815,7 @@ impl Device for Usb {
         usb.regs = regs;
         usb.host = false;
         usb.needs_bus_reset = false;
+        usb.reset_started = None;
         if had_host {
             usb.clear_host_packets();
         }

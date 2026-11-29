@@ -1,0 +1,106 @@
+name: Desktop builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add rustfmt clippy
+      - name: Install Linux build and smoke-test dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libx11-dev libxkbcommon-dev libegl-dev libgl-dev libgl1-mesa-dri xvfb xauth weston openssl desktop-file-utils
+          desktop-file-validate linux/io.github.Dotmazy.N120Emulator.desktop
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets
+      - name: Test workspace and export a session fixture
+        env:
+          N120_SESSION_FIXTURE_OUT: ${{ github.workspace }}/target/portable-session.n120
+        run: cargo test --locked --workspace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: session-${{ matrix.target }}
+          path: target/portable-session.n120
+          if-no-files-found: error
+      - name: Build Windows release
+        if: runner.os == 'Windows'
+        run: cargo build --locked --release --workspace
+      - name: Build and package Linux release
+        if: runner.os == 'Linux'
+        run: bash linux/build.sh
+      - name: Smoke-test Linux X11 and Wayland
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          N120_LIBRARY_SMOKE: "1"
+        run: |
+          set -euo pipefail
+          binary="target/${{ matrix.target }}/release/numworks"
+          env -u WAYLAND_DISPLAY -u WAYLAND_SOCKET xvfb-run -a timeout 60s "$binary" --window-smoke
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR="$(mktemp -d)"
+          weston --backend=headless-backend.so --renderer=pixman --socket=n120-ci --idle-time=0 --no-config --log="$XDG_RUNTIME_DIR/weston.log" &
+          compositor=$!
+          trap 'kill "$compositor" 2>/dev/null || true; cat "$XDG_RUNTIME_DIR/weston.log"' EXIT
+          for attempt in {1..50}; do
+            if [[ -S "$XDG_RUNTIME_DIR/n120-ci" ]]; then break; fi
+            sleep 0.1
+          done
+          test -S "$XDG_RUNTIME_DIR/n120-ci"
+          env -u DISPLAY -u WAYLAND_SOCKET WAYLAND_DISPLAY=n120-ci timeout 60s "$binary" --window-smoke
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: numworks-windows-x64
+          path: target/release/numworks.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Linux'
+        with:
+          name: numworks-${{ matrix.target }}
+          path: |
+            target/dist/numworks-linux-*
+          if-no-files-found: error
+
+  session-portability:
+    needs: desktop
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: session-*
+          path: sessions
+      - name: Compare session bytes across all three platforms
+        shell: bash
+        run: |
+          set -euo pipefail
+          windows=sessions/session-x86_64-pc-windows-msvc/portable-session.n120
+          cmp "$windows" sessions/session-x86_64-unknown-linux-gnu/portable-session.n120
+          cmp "$windows" sessions/session-aarch64-unknown-linux-gnu/portable-session.n120

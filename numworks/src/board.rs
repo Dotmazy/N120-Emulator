@@ -10,8 +10,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use stm32_emulator::{
     Engine, Profile, State, Width,
-    engine::StopReason,
-    peripherals::{Device, H7Power},
+    engine::{EngineSnapshot, StopReason},
+    peripherals::{Device, H7Power, StandbyWake},
+    profiles::MemoryKind,
     snapshot::{self, SnapshotError},
 };
 
@@ -19,10 +20,10 @@ use crate::{
     backlight::{Backlight, BacklightGpio},
     exti::{Exti, ExtiBus},
     flash::{self, MappedNor, Octospi, SharedNor},
-    keyboard::{Key, Matrix, MatrixGpio},
+    keyboard::{Key, KeyboardRevision, Matrix, MatrixGpio},
     lcd::{self, DisplayGpio, Lcd, LcdBus},
     rtc::{Rtc, RtcRcc},
-    timer::Timer,
+    timer::{Timer, TimerInterrupt},
     usb::{Usb, UsbPacket},
 };
 
@@ -73,6 +74,7 @@ pub struct Firmware {
     pub system_rom: Vec<u8>,
     pub boot_system_rom: bool,
     pub lcd_id: Option<u32>,
+    pub keyboard_revision: KeyboardRevision,
 }
 
 impl Firmware {
@@ -93,7 +95,9 @@ pub struct Calculator {
     battery: Arc<AtomicU8>,
     timer3: Timer,
     timer8: Timer,
+    timers: Arc<[Timer]>,
     usb: Usb,
+    power: H7Power,
     boot_mode: BootMode,
     reset_generation: u64,
     boot_image_sizes: [usize; 2],
@@ -110,24 +114,41 @@ struct Session {
     usb_power: UsbPower,
 }
 
+/// A complete, owned board snapshot that can be encoded after execution resumes.
+pub struct SessionCapture {
+    engine: EngineSnapshot,
+    board: Session,
+}
+
 const SESSION_ID: [u8; 8] = *b"N120SESS";
 const SESSION_VERSION: u32 = 1;
+
+impl SessionCapture {
+    pub fn encode(mut self) -> Result<Vec<u8>, SnapshotError> {
+        self.board.engine = self.engine.encode()?;
+        snapshot::pack(SESSION_ID, SESSION_VERSION, &self.board)
+    }
+}
 
 impl Calculator {
     /// Capture the complete current board in one versioned, checksummed file payload.
     pub fn save_session(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::pack(
-            SESSION_ID,
-            SESSION_VERSION,
-            &Session {
-                engine: self.engine.save_state()?,
+        self.capture_session()?.encode()
+    }
+
+    /// Copy board state for deferred encoding and I/O.
+    pub fn capture_session(&self) -> Result<SessionCapture, SnapshotError> {
+        Ok(SessionCapture {
+            engine: self.engine.capture_state()?,
+            board: Session {
+                engine: Vec::new(),
                 keyboard: snapshot::encode(&*self.keyboard.lock().unwrap())?,
                 battery: self.battery_percent(),
                 boot_mode: self.boot_mode,
                 boot_image_sizes: self.boot_image_sizes,
                 usb_power: self.usb_power,
             },
-        )
+        })
     }
 
     /// Rebuild the board from a session with no original firmware files required.
@@ -145,6 +166,12 @@ impl Calculator {
             saved.boot_mode,
         )?;
         calc.engine.restore_state(&saved.engine)?;
+        if let Some(interrupts) = calc.engine.bus().interrupt_lines() {
+            // Apply the saved RCC configuration to older fixed-clock snapshots.
+            RtcRcc::sync_clocks(&interrupts, &calc.timers, |offset| {
+                calc.read_clock_register(offset)
+            });
+        }
         calc.keyboard
             .lock()
             .unwrap()
@@ -210,11 +237,15 @@ impl Calculator {
         lcd_id: u32,
         mode: BootMode,
     ) -> Result<Self, Box<dyn Error>> {
-        let marker = firmware
-            .internal
-            .get(0x7fa00..0x7fa04)
-            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()));
-        let revised = marker.is_some_and(|value| value != 0 && !value >= 420);
+        let revised = match firmware.keyboard_revision {
+            KeyboardRevision::Original => false,
+            KeyboardRevision::Revised => true,
+            KeyboardRevision::Auto => firmware
+                .internal
+                .get(0x7fa00..0x7fa04)
+                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
+                .is_some_and(|value| value != 0 && !value >= 420),
+        };
         let keyboard = Arc::new(Mutex::new(Matrix::new(revised)));
         let lcd = Arc::new(Mutex::new(Lcd::new(lcd_id)));
         let nor = Arc::new(SharedNor::new(&firmware.slot_a, &firmware.slot_b));
@@ -224,7 +255,10 @@ impl Calculator {
         let lines = bus
             .interrupt_lines()
             .expect("Cortex-M system has interrupt lines");
-        let usb = Usb::new(lines.clone());
+        let clock = bus
+            .instruction_clock()
+            .expect("Cortex-M system has an instruction clock");
+        let usb = Usb::new(lines.clone(), clock.clone());
         let exti = Arc::new(Mutex::new(Exti::new(lines.clone())));
         let power = H7Power::new(lines.clone());
         keyboard
@@ -232,29 +266,37 @@ impl Calculator {
             .unwrap()
             .connect_inputs(exti.clone(), power.clone());
         bus.map_device("EXTI", 0x5800_0000, 0x400, ExtiBus(exti.clone()))?;
-        let clock = bus
-            .instruction_clock()
-            .expect("Cortex-M system has an instruction clock");
         let rtc = Rtc::new(clock.clone());
-        bus.replace_device("RCC", RtcRcc::new(rtc.clone()))?;
-        let timer1 = Timer::new(clock.clone(), false);
-        let timer3 = Timer::new(clock.clone(), false).with_gate_master(&timer1);
-        let timer8 = Timer::new(clock.clone(), false);
-        bus.map_device("TIM1", 0x4001_0000, 0x400, timer1)?;
-        bus.map_device("TIM3", 0x4000_0400, 0x400, timer3.clone())?;
-        bus.map_device("TIM8", 0x4001_0400, 0x400, timer8.clone())?;
-        for (name, address) in [
-            ("TIM2", 0x4000_0000),
-            ("TIM4", 0x4000_0800),
-            ("TIM6", 0x4000_1000),
+        let events = bus.cycle_events();
+        let timer = |wide, apb2, irq| {
+            Timer::new(
+                clock.clone(),
+                wide,
+                apb2,
+                TimerInterrupt::new(events.clone(), lines.clone(), irq),
+            )
+        };
+        let timer1 = timer(false, true, 25);
+        let timer3 = timer(false, false, 29).with_gate_master(&timer1);
+        let timer8 = timer(false, true, 44);
+        let mut timers = vec![timer1.clone(), timer3.clone(), timer8.clone()];
+        bus.map_timed_device("TIM1", 0x4001_0000, 0x400, timer1)?;
+        bus.map_timed_device("TIM3", 0x4000_0400, 0x400, timer3.clone())?;
+        bus.map_timed_device("TIM8", 0x4001_0400, 0x400, timer8.clone())?;
+        for (name, address, irq) in [
+            ("TIM2", 0x4000_0000, 28),
+            ("TIM4", 0x4000_0800, 30),
+            ("TIM6", 0x4000_1000, 54),
         ] {
-            bus.map_device(
-                name,
-                address,
-                0x400,
-                Timer::new(clock.clone(), name == "TIM2"),
-            )?;
+            let timer = timer(name == "TIM2", false, irq);
+            timers.push(timer.clone());
+            bus.map_timed_device(name, address, 0x400, timer)?;
         }
+        let timers: Arc<[Timer]> = timers.into();
+        bus.replace_device(
+            "RCC",
+            RtcRcc::new(rtc.clone(), lines.clone(), timers.clone()),
+        )?;
         bus.replace_device("GPIOA", MatrixGpio::new(keyboard.clone(), 0))?;
         bus.replace_device("GPIOB", DisplayGpio::new(lcd.clone(), clock.clone()))?;
         bus.replace_device("GPIOC", MatrixGpio::new(keyboard.clone(), 1))?;
@@ -268,7 +310,7 @@ impl Calculator {
             flash::CAPACITY as u32,
             MappedNor::new(nor.clone()),
         )?;
-        bus.map_device("PWR", 0x5802_4800, 0x400, power)?;
+        bus.map_device("PWR", 0x5802_4800, 0x400, power.clone())?;
         for (name, address, model) in [
             ("SYSCFG", 0x5800_0400, ControlKind::Syscfg),
             ("FLASH interface", FLASH_INTERFACE, ControlKind::Registers),
@@ -319,7 +361,9 @@ impl Calculator {
             battery,
             timer3,
             timer8,
+            timers,
             usb,
+            power,
             boot_mode: mode,
             reset_generation: 0,
             boot_image_sizes: [firmware.internal.len(), firmware.system_rom.len()],
@@ -329,6 +373,9 @@ impl Calculator {
 
     pub fn engine(&self) -> &Engine {
         &self.engine
+    }
+    pub fn debug_engine_mut(&mut self) -> &mut Engine {
+        &mut self.engine
     }
     pub fn run(&mut self, limit: Option<u64>) -> Result<(), &'static str> {
         self.engine.run(limit)
@@ -387,6 +434,14 @@ impl Calculator {
 
     /// Simulate the board reset button, sampling BOOT0 and retaining mapped memory.
     pub fn hardware_reset(&mut self, mode: BootMode) -> Result<(), Box<dyn Error>> {
+        self.reset_board(mode, None)
+    }
+
+    fn reset_board(
+        &mut self,
+        mode: BootMode,
+        standby_wake: Option<StandbyWake>,
+    ) -> Result<(), Box<dyn Error>> {
         let options = self.read_memory(FLASH_INTERFACE + internal_flash::BOOT_CUR, Width::Word)?;
         let programmed = match mode {
             BootMode::Normal => options << 16,
@@ -400,6 +455,17 @@ impl Calculator {
                 BootMode::Boot0 => 0, // ITCM RAM
             }
         };
+        if let Some(wake) = &standby_wake {
+            for region in Profile::stm32h725vet6().memory {
+                if region.kind == MemoryKind::Ram
+                    && (region.base != 0x3880_0000 || !wake.retains_backup_sram())
+                {
+                    self.engine
+                        .bus_mut()
+                        .load(region.base, &vec![0; region.size as usize])?;
+                }
+            }
+        }
         let stack = self.read_memory(base, Width::Word)?;
         let target = self.read_memory(base + 4, Width::Word)?;
         let image = match base {
@@ -425,13 +491,18 @@ impl Calculator {
             .into());
         }
         let running = self.engine.is_running();
+        let remaining = standby_wake.as_ref().and(self.engine.remaining_steps());
         self.engine.reset_from_vectors(base)?;
         self.reset_generation = self.reset_generation.wrapping_add(1);
         self.update_usb_inputs();
-        self.release_keys();
+        if let Some(wake) = standby_wake {
+            self.power.restore_standby_wake(wake);
+        } else {
+            self.release_keys();
+        }
         self.boot_mode = mode;
         if running {
-            self.engine.run(None)?;
+            self.engine.run(remaining)?;
         }
         Ok(())
     }
@@ -467,8 +538,29 @@ impl Calculator {
             .map_or(0, |clock| clock.ticks())
     }
 
+    /// Core clock selected by the guest RCC, in Hz.
+    pub fn core_clock_hz(&self) -> Option<u32> {
+        RtcRcc::core_frequency(|offset| self.read_clock_register(offset))
+    }
+
+    fn read_clock_register(&self, offset: u32) -> u32 {
+        self.read_memory(0x5802_4400 + offset, Width::Word)
+            .expect("NumWorks RCC is mapped")
+    }
+
     pub fn key(&mut self, key: Key, pressed: bool) {
+        let standby = self.engine.cpu().is_waiting_for_interrupt_or_event()
+            && self.power.system_standby_armed()
+            && self
+                .read_memory(0xe000_ed10, Width::Word)
+                .is_ok_and(|scr| scr & (1 << 2) != 0);
         self.keyboard.lock().unwrap().press(key, pressed);
+        if standby
+            && let Some(wake) = self.power.standby_pin_wake()
+            && let Err(error) = self.reset_board(self.boot_mode, Some(wake))
+        {
+            self.engine.report_reset_failure(error.to_string());
+        }
     }
 
     pub fn release_keys(&mut self) {
@@ -483,6 +575,10 @@ impl Calculator {
             pixels.extend_from_slice(&lcd.pixels);
             (lcd.revision, lcd.visible())
         })
+    }
+
+    pub fn lcd_visible(&self) -> bool {
+        self.lcd.lock().unwrap().visible()
     }
 
     pub fn pixel_writes(&self) -> u64 {
@@ -611,6 +707,10 @@ impl Calculator {
 
     pub fn usb_write_out(&mut self, data: &[u8]) -> UsbPacket<()> {
         self.usb.write_out(0, data)
+    }
+
+    pub(crate) fn usb_status_out(&mut self) -> UsbPacket<()> {
+        self.usb.status_out()
     }
 
     pub(crate) fn usb_packet_size(&self, input: bool) -> usize {

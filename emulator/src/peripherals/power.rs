@@ -10,6 +10,26 @@ const WAKE_CLEAR: usize = 0x20 / 4;
 const WAKE_FLAGS: usize = 0x24 / 4;
 const WAKE_CONFIG: usize = 0x28 / 4;
 const WAKE_MASK: u32 = 0x3f;
+const CPUCR: usize = 0x10 / 4;
+const ALL_DOMAINS_STANDBY: u32 = 7;
+const RUN_D3: u32 = 1 << 11;
+const STANDBY_FLAG: u32 = 1 << 6;
+const LOW_POWER_FLAGS: u32 = 0x1e0;
+const CLEAR_LOW_POWER_FLAGS: u32 = 1 << 9;
+
+/// Power registers retained across an STM32H7 system Standby wake reset.
+pub struct StandbyWake {
+    cr2: u32,
+    cr3: u32,
+    flags: u32,
+    config: u32,
+}
+
+impl StandbyWake {
+    pub fn retains_backup_sram(&self) -> bool {
+        self.cr2 & 1 != 0 // PWR_CR2.BREN
+    }
+}
 
 /// STM32H7 power registers with dedicated wake-pin edge detection.
 #[derive(Clone)]
@@ -42,6 +62,31 @@ impl H7Power {
             self.lines.event();
         }
     }
+
+    pub fn system_standby_armed(&self) -> bool {
+        let registers = self.registers.lock().unwrap();
+        registers[CPUCR] & (ALL_DOMAINS_STANDBY | RUN_D3) == ALL_DOMAINS_STANDBY
+            && registers[WAKE_FLAGS] == 0
+    }
+
+    pub fn standby_pin_wake(&self) -> Option<StandbyWake> {
+        let registers = self.registers.lock().unwrap();
+        (registers[WAKE_FLAGS] != 0).then_some(StandbyWake {
+            cr2: registers[2],
+            cr3: registers[3],
+            flags: registers[WAKE_FLAGS],
+            config: registers[WAKE_CONFIG],
+        })
+    }
+
+    pub fn restore_standby_wake(&self, retained: StandbyWake) {
+        let mut registers = self.registers.lock().unwrap();
+        registers[2] = retained.cr2;
+        registers[3] = retained.cr3;
+        registers[CPUCR] = STANDBY_FLAG;
+        registers[WAKE_FLAGS] = retained.flags;
+        registers[WAKE_CONFIG] = retained.config;
+    }
 }
 
 impl Device for H7Power {
@@ -55,6 +100,16 @@ impl Device for H7Power {
         match index {
             WAKE_CLEAR => registers[WAKE_FLAGS] &= !(value & mask & WAKE_MASK),
             WAKE_FLAGS => {}
+            CPUCR => {
+                let status = if value & mask & CLEAR_LOW_POWER_FLAGS == 0 {
+                    registers[CPUCR] & LOW_POWER_FLAGS
+                } else {
+                    0
+                };
+                let writable = mask & !(LOW_POWER_FLAGS | CLEAR_LOW_POWER_FLAGS);
+                registers[CPUCR] =
+                    (registers[CPUCR] & !writable & !LOW_POWER_FLAGS) | (value & writable) | status;
+            }
             _ => {
                 let merged = (registers[index] & !mask) | (value & mask);
                 registers[index] = match offset {

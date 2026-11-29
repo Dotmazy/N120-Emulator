@@ -23,6 +23,8 @@ const MAX_TRANSFER: usize = u16::MAX as usize;
 const MAX_QUEUE: usize = 32;
 const POLL: Duration = Duration::from_millis(10);
 const TIMEOUT: Duration = Duration::from_secs(5);
+const RECONNECT_TICKS: u64 = 1_600_000; // 25 ms on the N120's 64 MHz board clock.
+const DISCOVERY_LEASE: Duration = Duration::from_millis(500);
 
 const PIPE: i32 = -32;
 const TIMEOUT_STATUS: i32 = -110;
@@ -135,6 +137,8 @@ pub struct UsbIp {
     status: Arc<Mutex<Status>>,
     receive: Receiver<(u64, Command)>,
     requests: Vec<Request>,
+    pending_attach: bool,
+    detached_at: Option<u64>,
 }
 
 impl UsbIp {
@@ -157,6 +161,7 @@ impl UsbIp {
             status: status.clone(),
             send,
             claimed: Arc::new(AtomicBool::new(false)),
+            preview: Arc::new(Mutex::new(None)),
             trace: std::env::var_os("N120_USBIP_TRACE").is_some(),
         };
         let listener = thread::Builder::new()
@@ -171,6 +176,8 @@ impl UsbIp {
             status,
             receive,
             requests: Vec::new(),
+            pending_attach: false,
+            detached_at: None,
         })
     }
 
@@ -186,6 +193,8 @@ impl UsbIp {
         *status = Status::default();
         drop(status);
         self.requests.clear();
+        self.pending_attach = false;
+        self.detached_at = None;
         calc.usb_host_detach();
     }
 
@@ -197,13 +206,29 @@ impl UsbIp {
                 continue;
             }
             match command {
-                Command::Attach => calc.usb_host_attach(),
+                Command::Attach => self.pending_attach = true,
                 Command::Detach => {
+                    self.pending_attach = false;
+                    if calc.usb_host_attached() {
+                        self.detached_at = Some(calc.cycles());
+                    }
                     calc.usb_host_detach();
                     self.requests.clear();
                 }
                 Command::Control(request) => self.requests.push(request),
             }
+        }
+        // DEVLIST reads live descriptors with a temporary connection. Leave
+        // a guest-visible disconnect interval before a following IMPORT can
+        // assert VBUS again, even when both commands arrive in one host batch.
+        if self.pending_attach
+            && self
+                .detached_at
+                .is_none_or(|at| calc.cycles().wrapping_sub(at) >= RECONNECT_TICKS)
+        {
+            self.pending_attach = false;
+            self.detached_at = None;
+            calc.usb_host_attach();
         }
         self.requests.retain_mut(|request| {
             let result = if request.canceled.load(Ordering::Relaxed)
@@ -211,6 +236,17 @@ impl UsbIp {
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline)
             {
+                if let Transfer::Control(control) = &request.transfer
+                    && std::env::var_os("N120_USBIP_TRACE").is_some()
+                {
+                    let registers = [0x14, 0x18, 0x804, 0x900, 0x908, 0xb00, 0xb10].map(|offset| {
+                        calc.read_memory(0x4004_0000 + offset, stm32_emulator::Width::Word).unwrap_or(0)
+                    });
+                    eprintln!(
+                        "USB/IP timeout at {} PC={:#010x} GINTSTS/GINTMSK/DCTL/DIEPCTL0/DIEPINT0/DOEPCTL0/DOEPTSIZ0={registers:08x?}",
+                        control.stage(), calc.engine().cpu().pc(),
+                    );
+                }
                 request.transfer.cancel(calc);
                 Err(TransferError(
                     TIMEOUT_STATUS,
@@ -222,6 +258,8 @@ impl UsbIp {
                     PIPE,
                     "resume the calculator before requesting USB transfers",
                 ))
+            } else if self.pending_attach {
+                return true;
             } else {
                 match request.transfer.poll(calc) {
                     Poll::Ready(result) => result.map_err(|error| TransferError(PIPE, error)),
@@ -252,7 +290,14 @@ struct Worker {
     status: Arc<Mutex<Status>>,
     send: Sender<(u64, Command)>,
     claimed: Arc<AtomicBool>,
+    preview: Arc<Mutex<Option<Preview>>>,
     trace: bool,
+}
+
+struct Preview {
+    epoch: u64,
+    expires: Instant,
+    info: DeviceInfo,
 }
 
 impl Worker {
@@ -271,6 +316,7 @@ impl Worker {
     fn serve(&self, listener: TcpListener) {
         let mut clients: Vec<thread::JoinHandle<()>> = Vec::new();
         while !self.stopped() {
+            self.expire_preview();
             clients.retain(|client| !client.is_finished());
             match listener.accept() {
                 Ok((mut socket, _)) if clients.len() < 8 => {
@@ -304,6 +350,22 @@ impl Worker {
                     break;
                 }
             }
+        }
+    }
+
+    fn expire_preview(&self) {
+        let mut preview = self.preview.lock().unwrap();
+        if preview
+            .as_ref()
+            .is_some_and(|preview| Instant::now() >= preview.expires)
+            && self
+                .claimed
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let expired = preview.take().unwrap();
+            let _ = self.send.send((expired.epoch, Command::Detach));
+            self.claimed.store(false, Ordering::Release);
         }
     }
 
@@ -346,29 +408,68 @@ impl Worker {
             }
             return Ok(());
         }
-        let result = self.export(socket, op, listing);
+        let preview = self.preview.lock().unwrap().take();
+        let info = preview
+            .filter(|preview| preview.epoch == self.accepted_epoch)
+            .and_then(|preview| {
+                if Instant::now() < preview.expires {
+                    Some(preview.info)
+                } else {
+                    let _ = self.send(Command::Detach);
+                    None
+                }
+            });
+        let result = self.export(socket, op, listing, info);
         {
             let mut status = self.status.lock().unwrap();
             if !self.disconnected() {
                 status.imported = false;
             }
         }
-        let _ = self.send(Command::Detach);
+        match result {
+            Ok(Some(info)) if !self.disconnected() => {
+                *self.preview.lock().unwrap() = Some(Preview {
+                    epoch: self.accepted_epoch,
+                    expires: Instant::now() + DISCOVERY_LEASE,
+                    info,
+                });
+                self.claimed.store(false, Ordering::Release);
+                return Ok(());
+            }
+            _ => {
+                let _ = self.send(Command::Detach);
+            }
+        }
         self.claimed.store(false, Ordering::Release);
-        result
+        result.map(drop)
     }
 
-    fn export(&self, socket: &mut TcpStream, op: u16, listing: bool) -> io::Result<()> {
-        self.send(Command::Attach)
-            .map_err(|_| invalid("emulator closed"))?;
-        let info = match self.device_info().and_then(|info| {
-            if !listing {
-                // The importing virtual host controller owns its local address.
-                // Assign an address on the emulated bus before forwarding its URBs.
-                self.control([0, 5, 1, 0, 0, 0, 0, 0])?;
-            }
-            Ok(info)
-        }) {
+    fn export(
+        &self,
+        socket: &mut TcpStream,
+        op: u16,
+        listing: bool,
+        preview: Option<DeviceInfo>,
+    ) -> io::Result<Option<DeviceInfo>> {
+        // Reuse the live session for an IMPORT immediately following DEVLIST.
+        // A discovery request by itself releases the virtual cable on expiry.
+        let info = match preview
+            .map_or_else(
+                || {
+                    self.send(Command::Attach)
+                        .map_err(|_| invalid("emulator closed"))?;
+                    self.device_info()
+                },
+                Ok,
+            )
+            .and_then(|info| {
+                if !listing {
+                    // The importing virtual host controller owns its local address.
+                    // Assign an address on the emulated bus before forwarding its URBs.
+                    self.control([0, 5, 1, 0, 0, 0, 0, 0])?;
+                }
+                Ok(info)
+            }) {
             Ok(info) => info,
             Err(error) => {
                 socket.write_all(&management(op, 1))?;
@@ -381,12 +482,13 @@ impl Worker {
         }
         socket.write_all(&info.device)?;
         if listing {
-            return socket.write_all(&info.interfaces);
+            socket.write_all(&info.interfaces)?;
+            return Ok(Some(info));
         }
         {
             let mut status = self.status.lock().unwrap();
             if self.disconnected() {
-                return Ok(());
+                return Ok(None);
             }
             status.imported = true;
             status.error = None;
@@ -394,7 +496,8 @@ impl Worker {
         if self.trace {
             eprintln!("USB/IP import accepted for bus 1-1");
         }
-        self.urbs(socket)
+        self.urbs(socket)?;
+        Ok(None)
     }
 
     fn read_management(&self, socket: &mut TcpStream, mut dest: &mut [u8]) -> io::Result<()> {
@@ -480,6 +583,7 @@ impl Worker {
         let mut chunk = [0; 8192];
         let mut queue: VecDeque<Urb> = VecDeque::new();
         let mut active: Vec<(Urb, Pending)> = Vec::new();
+        let mut reported_transfer_error = false;
         while !self.disconnected() {
             for index in (0..active.len()).rev() {
                 if let Some(result) = active[index].1.result() {
@@ -501,11 +605,12 @@ impl Worker {
                         let status = result.as_ref().map_or_else(|error| error.0, |_| 0);
                         eprintln!("USB/IP #{seq} EP{endpoint} {direction} status={status}");
                     }
-                    if let Err(error) = &result {
+                    if reported_transfer_error || result.is_err() {
                         let mut status = self.status.lock().unwrap();
                         if !self.disconnected() {
-                            status.error = Some(error.1.into());
+                            status.error = result.as_ref().err().map(|error| error.1.into());
                         }
+                        reported_transfer_error = result.is_err();
                     }
                     urb.reply(stream, result)?;
                 }
@@ -796,6 +901,9 @@ fn retry(error: &io::Error) -> bool {
 }
 
 #[cfg(test)]
+mod pi_test;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -820,6 +928,8 @@ mod tests {
             status: Arc::new(Mutex::new(Status::default())),
             receive,
             requests: Vec::new(),
+            pending_attach: false,
+            detached_at: None,
         };
         send.send((0, Command::Attach)).unwrap();
         server.service(&mut calc);

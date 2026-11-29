@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     error::Error,
     fmt,
     time::{Duration, Instant},
@@ -7,7 +8,7 @@ use std::{
 
 use crate::{
     cpu::{Cpu, CpuError, DecodeCache, StepOutcome},
-    memory::{Bus, BusSnapshot, InstructionClock},
+    memory::{Bus, BusSnapshot, InstructionClock, WatchpointHit, WatchpointKind, Watchpoints},
     profiles::Profile,
     snapshot::{self, SnapshotError},
 };
@@ -21,6 +22,8 @@ pub enum StopReason {
     Breakpoint(u8),
     CpuLockUp,
     SystemResetRequested,
+    DebugBreakpoint,
+    DebugWatchpoint(WatchpointHit),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -45,6 +48,10 @@ impl fmt::Display for State {
                 StopReason::SystemResetRequested => {
                     f.write_str("firmware requested a system reset")
                 }
+                StopReason::DebugBreakpoint => f.write_str("paused at debugger breakpoint"),
+                StopReason::DebugWatchpoint(hit) => {
+                    write!(f, "paused at debugger watchpoint {:#010x}", hit.address)
+                }
             },
         }
     }
@@ -64,10 +71,13 @@ pub struct Engine {
     clock_hz: u32,
     pause_on_lock_up: bool,
     lock_up: Option<CpuError>,
+    debug_breakpoints: BTreeSet<u32>,
+    skip_debug_breakpoint: Option<u32>,
+    watchpoints: Watchpoints,
 }
 
 #[derive(Serialize, Deserialize)]
-struct EngineSnapshot {
+pub struct EngineSnapshot {
     cpu: Cpu,
     bus: BusSnapshot,
     vector_base: u32,
@@ -84,6 +94,13 @@ struct EngineSnapshot {
 const SNAPSHOT_ID: [u8; 8] = *b"STM32SAV";
 const SNAPSHOT_VERSION: u32 = 1;
 const MAX_CATCH_UP: Duration = Duration::from_millis(12);
+
+impl EngineSnapshot {
+    /// Encode the captured state in the STM32 session format.
+    pub fn encode(self) -> Result<Vec<u8>, SnapshotError> {
+        snapshot::pack(SNAPSHOT_ID, SNAPSHOT_VERSION, &self)
+    }
+}
 
 struct Timing {
     start: Instant,
@@ -120,26 +137,27 @@ impl Timing {
 
 impl Engine {
     pub fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::pack(
-            SNAPSHOT_ID,
-            SNAPSHOT_VERSION,
-            &EngineSnapshot {
-                cpu: self.cpu.clone(),
-                bus: self.bus.save_state()?,
-                vector_base: self.vector_base,
-                state: self.state.clone(),
-                executed: self.executed,
-                speed: self.speed,
-                remaining: self.remaining,
-                virtual_speed: self
-                    .virtual_pacing
-                    .as_ref()
-                    .map(|(_, multiplier, _)| *multiplier),
-                clock_hz: self.clock_hz,
-                pause_on_lock_up: self.pause_on_lock_up,
-                lock_up: self.lock_up.clone(),
-            },
-        )
+        self.capture_state()?.encode()
+    }
+
+    /// Capture an owned copy so the caller can encode it after resuming execution.
+    pub fn capture_state(&self) -> Result<EngineSnapshot, SnapshotError> {
+        Ok(EngineSnapshot {
+            cpu: self.cpu.clone(),
+            bus: self.bus.save_state()?,
+            vector_base: self.vector_base,
+            state: self.state.clone(),
+            executed: self.executed,
+            speed: self.speed,
+            remaining: self.remaining,
+            virtual_speed: self
+                .virtual_pacing
+                .as_ref()
+                .map(|(_, multiplier, _)| *multiplier),
+            clock_hz: self.clock_hz,
+            pause_on_lock_up: self.pause_on_lock_up,
+            lock_up: self.lock_up.clone(),
+        })
     }
 
     /// Restore into a machine built with the same profile and device topology.
@@ -220,6 +238,9 @@ impl Engine {
             clock_hz: profile.clock_hz,
             pause_on_lock_up: true,
             lock_up: None,
+            debug_breakpoints: BTreeSet::new(),
+            skip_debug_breakpoint: None,
+            watchpoints: Watchpoints::default(),
         })
     }
 
@@ -244,6 +265,42 @@ impl Engine {
     }
     pub fn bus_mut(&mut self) -> &mut Bus {
         &mut self.bus
+    }
+
+    pub fn set_debug_register(&mut self, index: usize, value: u32) -> Result<(), &'static str> {
+        if self.is_running() {
+            return Err("pause before writing registers");
+        }
+        self.cpu.set_debug_register(index, value)
+    }
+
+    pub fn set_debug_breakpoint(&mut self, address: u32, enabled: bool) {
+        let address = address & !1;
+        if enabled {
+            self.debug_breakpoints.insert(address);
+        } else {
+            self.debug_breakpoints.remove(&address);
+        }
+    }
+
+    pub fn clear_debug_breakpoints(&mut self) {
+        self.debug_breakpoints.clear();
+        self.skip_debug_breakpoint = None;
+    }
+
+    pub fn set_debug_watchpoint(
+        &mut self,
+        kind: WatchpointKind,
+        address: u32,
+        length: u32,
+        enabled: bool,
+    ) -> Result<(), &'static str> {
+        self.watchpoints.set(kind, address, length, enabled)
+    }
+
+    pub fn clear_debug_points(&mut self) {
+        self.clear_debug_breakpoints();
+        self.watchpoints.clear();
     }
     pub fn state(&self) -> &State {
         &self.state
@@ -328,6 +385,7 @@ impl Engine {
     }
 
     fn finish_reset(&mut self) {
+        self.skip_debug_breakpoint = None;
         self.lock_up = None;
         self.remaining = None;
         self.state = State::Paused(StopReason::Reset);
@@ -344,6 +402,8 @@ impl Engine {
             return Err("instruction limit must be positive");
         }
         self.remaining = limit;
+        self.skip_debug_breakpoint =
+            matches!(self.state, State::Paused(StopReason::DebugBreakpoint)).then(|| self.cpu.pc());
         self.state = State::Running;
         self.timing = Timing::new();
         if let Some((clock, _, origin)) = &mut self.virtual_pacing {
@@ -367,7 +427,7 @@ impl Engine {
             return Err("reset to clear CPU lock-up");
         }
         self.state = State::Paused(StopReason::SingleStep);
-        self.execute();
+        self.execute::<true>(1, false);
         if self.bus.take_reset_request() {
             self.state = State::Paused(StopReason::SystemResetRequested);
         }
@@ -387,14 +447,35 @@ impl Engine {
             let catch_up_cycles = (MAX_CATCH_UP.as_secs_f64() * rate) as u64;
             if virtual_due.saturating_sub(elapsed_cycles) > catch_up_cycles {
                 // Drop excess host scheduling debt without changing guest cycles.
-                self.timing.start = now - MAX_CATCH_UP;
+                self.timing.start = now.checked_sub(MAX_CATCH_UP).unwrap_or(now);
                 *origin = clock.ticks();
                 virtual_due = catch_up_cycles;
             }
+            self.bus
+                .set_sleep_pace_deadline(Some(origin.wrapping_add(virtual_due)));
             256
         } else {
             self.timing.ready(self.speed, 256)
         };
+        let result = if self.debug_breakpoints.is_empty() && self.watchpoints.is_empty() {
+            self.tick_batch::<false>(batch, virtual_due)
+        } else {
+            self.tick_batch::<true>(batch, virtual_due)
+        };
+        if self.virtual_pacing.is_some() {
+            self.bus.set_sleep_pace_deadline(None);
+        }
+        result
+    }
+
+    fn tick_batch<const BREAKPOINTS: bool>(
+        &mut self,
+        batch: u64,
+        virtual_due: u64,
+    ) -> Option<Duration> {
+        // Group continuous idle waits with no modeled SysTick wake deadline.
+        // Bounded probes and single-step keep their existing behavior.
+        let idle_ticks = if self.remaining.is_none() { 64 } else { 1 };
         for _ in 0..batch {
             if !self.is_running() {
                 return None;
@@ -410,7 +491,15 @@ impl Engine {
                     return Some(Duration::from_secs_f64(seconds.clamp(1e-9, 1.0)));
                 }
             }
-            self.execute();
+            self.execute::<BREAKPOINTS>(idle_ticks, true);
+            if BREAKPOINTS
+                && matches!(
+                    self.state,
+                    State::Paused(StopReason::DebugBreakpoint | StopReason::DebugWatchpoint(_))
+                )
+            {
+                return None;
+            }
             self.timing.executed += 1;
             if self.bus.take_reset_request() {
                 self.state = State::Paused(StopReason::SystemResetRequested);
@@ -434,22 +523,49 @@ impl Engine {
         })
     }
 
-    fn execute(&mut self) {
+    fn execute<const BREAKPOINTS: bool>(&mut self, idle_ticks: u64, check_breakpoints: bool) {
         if self.lock_up.is_some() {
             // Peripherals keep their time base while the core is unable to retire instructions.
             self.bus.instruction_retired();
             return;
         }
-        match self
-            .cpu
-            .step_cached(&mut self.bus, Some(&mut self.decode_cache))
-        {
+        let skip = if BREAKPOINTS && check_breakpoints {
+            self.skip_debug_breakpoint.take()
+        } else {
+            None
+        };
+        let breakpoints = &self.debug_breakpoints;
+        let watchpoints =
+            (BREAKPOINTS && !self.watchpoints.is_empty()).then_some(&self.watchpoints);
+        match self.cpu.step_cached(
+            &mut self.bus,
+            Some(&mut self.decode_cache),
+            idle_ticks,
+            |pc| {
+                (
+                    BREAKPOINTS
+                        && check_breakpoints
+                        && skip != Some(pc)
+                        && breakpoints.contains(&pc),
+                    watchpoints,
+                )
+            },
+        ) {
             Ok(outcome) => {
                 if matches!(outcome, StepOutcome::Executed | StepOutcome::Breakpoint(_)) {
                     self.executed = self.executed.saturating_add(1);
                 }
-                if let StepOutcome::Breakpoint(immediate) = outcome {
-                    self.state = State::Paused(StopReason::Breakpoint(immediate));
+                match outcome {
+                    StepOutcome::Breakpoint(immediate) => {
+                        self.state = State::Paused(StopReason::Breakpoint(immediate))
+                    }
+                    StepOutcome::DebugBreakpoint => {
+                        let reason = watchpoints
+                            .and_then(Watchpoints::take_hit)
+                            .map_or(StopReason::DebugBreakpoint, StopReason::DebugWatchpoint);
+                        self.state = State::Paused(reason);
+                    }
+                    _ => {}
                 }
             }
             Err(error @ CpuError::LockUp { .. }) => {

@@ -2,13 +2,16 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use stm32_emulator::{
-    memory::InstructionClock,
+    memory::{InstructionClock, InterruptLines},
     peripherals::{Device, Rcc},
     profiles::PeripheralKind,
     snapshot::{self, SnapshotError},
 };
 
-const CYCLES_PER_SECOND: u64 = 64_000_000;
+use crate::{BOARD_CLOCK_HZ, timer::Timer};
+
+const CYCLES_PER_SECOND: u64 = BOARD_CLOCK_HZ as u64;
+const HSE_HZ: u32 = 8_000_000;
 const INIT: u32 = 1 << 7;
 const BDCR: u32 = 0x70;
 const BDRST: u32 = 1 << 16;
@@ -197,14 +200,29 @@ impl Device for Rtc {
 pub(crate) struct RtcRcc {
     rcc: Rcc,
     rtc: Rtc,
+    interrupts: InterruptLines,
+    timers: Arc<[Timer]>,
 }
 
 impl RtcRcc {
-    pub fn new(rtc: Rtc) -> Self {
+    pub fn new(rtc: Rtc, interrupts: InterruptLines, timers: Arc<[Timer]>) -> Self {
         Self {
             rcc: Rcc::new(PeripheralKind::RccH7),
             rtc,
+            interrupts,
+            timers,
         }
+    }
+
+    pub fn sync_clocks(interrupts: &InterruptLines, timers: &[Timer], read: impl Fn(u32) -> u32) {
+        if let Some(core_hz) = Self::core_frequency(&read) {
+            interrupts.set_systick_clock(BOARD_CLOCK_HZ, core_hz);
+            Timer::set_bus_clocks(timers, Rcc::h7_timer_frequencies(read, core_hz));
+        }
+    }
+
+    pub fn core_frequency(read: impl Fn(u32) -> u32) -> Option<u32> {
+        Rcc::h7_core_frequency(read, HSE_HZ)
     }
 }
 
@@ -215,6 +233,11 @@ impl Device for RtcRcc {
 
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
         self.rcc.write(offset, value, mask);
+        if matches!(offset, 0 | 0x10 | 0x18 | 0x1c | 0x28 | 0x2c | 0x30 | 0x34) {
+            Self::sync_clocks(&self.interrupts, &self.timers, |register| {
+                self.rcc.read(register)
+            });
+        }
         if offset == BDCR {
             let control = self.rcc.read(BDCR);
             self.rtc.select_clock(control);

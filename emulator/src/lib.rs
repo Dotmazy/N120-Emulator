@@ -4,6 +4,7 @@
 pub mod cpu;
 pub mod engine;
 pub mod memory;
+pub mod perf;
 pub mod peripherals;
 pub mod profiles;
 pub mod snapshot;

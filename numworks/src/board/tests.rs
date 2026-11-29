@@ -1,6 +1,251 @@
 use super::*;
 
 #[test]
+fn timer_update_wakes_wfi_at_the_clock_deadline_and_reasserts_until_acknowledged() {
+    let mut image = firmware(&[0xbf30, 0xbe07], &[]); // WFI; BKPT #7.
+    let irq = 28;
+    let vector = (16 + irq) * 4;
+    let handler = 0x100;
+    image.internal.resize(handler + 4, 0);
+    image.internal[vector..vector + 4]
+        .copy_from_slice(&(FLASH_BASE + handler as u32 + 1).to_le_bytes());
+    // BKPT #5; BX LR.
+    image.internal[handler..handler + 4].copy_from_slice(&[5, 0xbe, 0x70, 0x47]);
+    let mut calc = Calculator::boot(&image).unwrap();
+    let tim2 = 0x4000_0000;
+    for (address, val) in [
+        (0x5802_4418, 8), // HCLK and the APB1 timer clock run at 32 MHz.
+        (0xe000_e100, 1 << irq),
+        (tim2 + 0x2c, 999),
+        (tim2 + 0x0c, 1), // Update interrupt enable.
+        (tim2, 1),
+    ] {
+        calc.engine
+            .bus_mut()
+            .write(address, Width::Word, val)
+            .unwrap();
+    }
+    calc.set_speed(0);
+    calc.run(None).unwrap();
+    for _ in 0..16 {
+        if calc.tick().is_none() {
+            break;
+        }
+    }
+    assert!(matches!(
+        calc.status(),
+        State::Paused(StopReason::Breakpoint(5))
+    ));
+    assert_eq!(calc.cycles(), 2001);
+    assert_eq!(calc.engine.cpu().xpsr() & 0x1ff, (16 + irq) as u32);
+    let mut calc = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+
+    // The asserted line remains pending after exception return.
+    calc.step().unwrap();
+    calc.step().unwrap();
+    assert!(matches!(
+        calc.status(),
+        State::Paused(StopReason::Breakpoint(5))
+    ));
+    calc.engine
+        .bus_mut()
+        .write(tim2 + 0x10, Width::Word, 0)
+        .unwrap();
+    calc.step().unwrap();
+    calc.step().unwrap();
+    assert!(matches!(
+        calc.status(),
+        State::Paused(StopReason::Breakpoint(7))
+    ));
+}
+
+#[test]
+fn gated_timer_update_wakes_a_restored_cpu_after_qualified_ticks() {
+    let mut image = firmware(&[0xbf30, 0xbe07], &[]);
+    let irq = 29;
+    let vector = (16 + irq) * 4;
+    let handler = 0x100;
+    image.internal.resize(handler + 2, 0);
+    image.internal[vector..vector + 4]
+        .copy_from_slice(&(FLASH_BASE + handler as u32 + 1).to_le_bytes());
+    image.internal[handler..handler + 2].copy_from_slice(&[5, 0xbe]);
+    let mut calc = Calculator::boot(&image).unwrap();
+    let tim1 = 0x4001_0000;
+    let tim3 = 0x4000_0400;
+    for (address, val) in [
+        (0x5802_4418, 8),
+        (0x5802_441c, 5 << 4),
+        (0xe000_e100, 1 << irq),
+        (tim1 + 0x2c, 7),
+        (tim1 + 0x34, 4),
+        (tim1 + 0x18, 6 << 4),
+        (tim1 + 4, 4 << 4),
+        (tim1, 1), // TIM1 runs at 32 MHz and gates TIM3 for 4 of every 8 ticks.
+        (tim3 + 8, 5),
+        (tim3 + 0x2c, 3), // TIM3 needs 4 ticks at 16 MHz to raise the update IRQ.
+        (tim3 + 0x0c, 1),
+        (tim3, 1),
+    ] {
+        calc.engine
+            .bus_mut()
+            .write(address, Width::Word, val)
+            .unwrap();
+    }
+    calc.step().unwrap();
+    let mut calc = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    calc.set_speed(0);
+    calc.run(None).unwrap();
+    assert!(calc.tick().is_none());
+    assert!(matches!(
+        calc.status(),
+        State::Paused(StopReason::Breakpoint(5))
+    ));
+    assert_eq!(calc.cycles(), 25);
+}
+
+#[test]
+fn systick_follows_the_stm32h7_clock_during_firmware_clock_switches() {
+    let mut calc = Calculator::boot(&firmware(&[0xe7fe], &[])).unwrap();
+    let rcc = 0x5802_4400;
+    let systick = 0xe000_e010;
+    assert_eq!(calc.core_clock_hz(), Some(64_000_000));
+    let write = |calc: &mut Calculator, addr, value| {
+        calc.engine
+            .bus_mut()
+            .write(addr, Width::Word, value)
+            .unwrap();
+    };
+    let count = |calc: &Calculator| calc.read_memory(systick + 8, Width::Word).unwrap();
+    let run = |calc: &mut Calculator, ticks| {
+        let end = calc.cycles() + ticks;
+        while calc.cycles() < end {
+            calc.step().unwrap();
+        }
+        assert_eq!(calc.cycles(), end);
+    };
+
+    // PLL1P = 8 MHz / 4 * 270 / 1 = 540 MHz. Clock source is core / 8.
+    write(&mut calc, rcc + 0x28, (4 << 4) | 2);
+    write(&mut calc, rcc + 0x30, 269);
+    write(&mut calc, rcc + 0x10, 3);
+    assert_eq!(calc.core_clock_hz(), Some(540_000_000));
+    write(&mut calc, systick + 4, 67_499);
+    write(&mut calc, systick, 1);
+    run(&mut calc, 32_000);
+    assert_eq!(count(&calc), 33_750);
+
+    // CSI / 4 = 1 MHz, so the remaining 33,750 counts take 270 ms.
+    write(&mut calc, rcc + 0x18, 9 << 8);
+    write(&mut calc, rcc + 0x10, 1);
+    let saved = calc.save_session().unwrap();
+    let mut calc = Calculator::load_session(&saved).unwrap();
+    assert_eq!(calc.core_clock_hz(), Some(1_000_000));
+    run(&mut calc, 64_000);
+    assert_eq!(count(&calc), 33_625);
+
+    write(&mut calc, systick + 4, 124);
+    write(&mut calc, systick + 8, 0);
+    run(&mut calc, 63_999);
+    let flag = |calc: &Calculator| calc.read_memory(systick, Width::Word).unwrap() & (1 << 16);
+    assert_eq!(flag(&calc), 0);
+    run(&mut calc, 1);
+    assert_eq!(flag(&calc), 1 << 16);
+}
+
+#[test]
+fn dwt_cycle_counter_follows_rcc_and_preserves_its_value_across_trace_gates() {
+    let mut calc = Calculator::boot(&firmware(&[0xe7fe], &[])).unwrap();
+    let rcc = 0x5802_4400;
+    let demcr = 0xe000_edfc;
+    let dwt_ctrl = 0xe000_1000;
+    let cyccnt = dwt_ctrl + 4;
+    let write = |calc: &mut Calculator, address, value| {
+        calc.engine
+            .bus_mut()
+            .write(address, Width::Word, value)
+            .unwrap();
+    };
+    let count = |calc: &Calculator| calc.read_memory(cyccnt, Width::Word).unwrap();
+    let step = |calc: &mut Calculator, ticks| {
+        for _ in 0..ticks {
+            calc.step().unwrap();
+        }
+    };
+
+    write(&mut calc, rcc + 0x28, (4 << 4) | 2);
+    write(&mut calc, rcc + 0x30, 269);
+    write(&mut calc, rcc + 0x10, 3); // 540 MHz core
+    write(&mut calc, demcr, 1 << 24);
+    write(&mut calc, cyccnt, u32::MAX - 10);
+    write(&mut calc, dwt_ctrl, 1);
+    step(&mut calc, 8);
+    assert_eq!(count(&calc), 56); // 67 core cycles across the 32-bit wrap
+
+    write(&mut calc, demcr, 0);
+    step(&mut calc, 8);
+    assert_eq!(count(&calc), 56);
+    write(&mut calc, rcc + 0x10, 1); // 4 MHz core
+    write(&mut calc, demcr, 1 << 24);
+    let snapshot = calc.save_session().unwrap();
+    for calc in [&mut calc, &mut Calculator::load_session(&snapshot).unwrap()] {
+        step(calc, 16);
+        assert_eq!(count(calc), 57);
+        write(calc, dwt_ctrl, 0);
+        step(calc, 16);
+        assert_eq!(count(calc), 57);
+    }
+}
+
+#[test]
+fn apb_timers_and_the_gated_pwm_follow_rcc_prescalers() {
+    let mut calc = Calculator::boot(&firmware(&[0xe7fe], &[])).unwrap();
+    let rcc = 0x5802_4400;
+    let tim1 = 0x4001_0000;
+    let tim2 = 0x4000_0000;
+    let tim3 = 0x4000_0400;
+    let tim8 = 0x4001_0400;
+    let write = |calc: &mut Calculator, address, value| {
+        calc.engine
+            .bus_mut()
+            .write(address, Width::Word, value)
+            .unwrap();
+    };
+    let counts = |calc: &Calculator| {
+        [tim2, tim8, tim3].map(|base| calc.read_memory(base + 0x24, Width::Word).unwrap())
+    };
+    let run = |calc: &mut Calculator| {
+        for _ in 0..256 {
+            calc.step().unwrap();
+        }
+    };
+
+    // HCLK = HSI / 2. With TIMPRE=0, APB1 timers run at HCLK / 2 and APB2 at HCLK.
+    write(&mut calc, rcc + 0x18, 8);
+    write(&mut calc, rcc + 0x1c, (5 << 4) | (4 << 8));
+    write(&mut calc, tim1 + 0x2c, 7);
+    write(&mut calc, tim1 + 0x34, 4);
+    write(&mut calc, tim1 + 0x18, 6 << 4); // PWM mode 1.
+    write(&mut calc, tim1 + 4, 4 << 4); // OC1REF as the internal trigger.
+    write(&mut calc, tim1, 1);
+    write(&mut calc, tim3 + 8, 5); // Gate TIM3 with TIM1's output.
+    for timer in [tim2, tim3, tim8] {
+        write(&mut calc, timer, 1);
+    }
+    run(&mut calc);
+    assert_eq!(counts(&calc), [64, 128, 32]);
+    for _ in 0..3 {
+        calc.step().unwrap();
+    }
+
+    let mut calc = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    write(&mut calc, rcc + 0x10, 1 << 15); // TIMPRE=1 raises APB1 timer input to HCLK.
+    calc.step().unwrap();
+    assert_eq!(counts(&calc), [65, 130, 33]); // Each timer retains its fractional tick.
+    run(&mut calc);
+    assert_eq!(counts(&calc), [193, 258, 97]);
+}
+
+#[test]
 fn power_switch_wakes_wfe_and_latches_the_dedicated_wakeup_flag() {
     let mut calc = Calculator::boot(&firmware(&[0xbf20, 0x2007, 0xbe00], &[])).unwrap();
     let pwr = 0x5802_4800;
@@ -12,13 +257,51 @@ fn power_switch_wakes_wfe_and_latches_the_dedicated_wakeup_flag() {
     assert_eq!(calc.engine().cpu().pc(), waiting_pc);
     calc.key(switch, false);
 
-    calc.engine.bus_mut().write(pwr + 0x28, Width::Word, 0x0002_0001).unwrap();
+    calc.engine
+        .bus_mut()
+        .write(pwr + 0x28, Width::Word, 0x0002_0001)
+        .unwrap();
     calc.key(switch, true);
     assert_eq!(calc.read_memory(pwr + 0x24, Width::Word).unwrap(), 1);
     calc.step().unwrap();
     assert_eq!(calc.engine().cpu().registers()[0], 7);
-    calc.engine.bus_mut().write(pwr + 0x20, Width::Word, 1).unwrap();
+    calc.engine
+        .bus_mut()
+        .write(pwr + 0x20, Width::Word, 1)
+        .unwrap();
     assert_eq!(calc.read_memory(pwr + 0x24, Width::Word).unwrap(), 0);
+}
+
+#[test]
+fn standby_pin_wake_restarts_at_boot_vectors_and_retains_backup_state() {
+    let mut calc = Calculator::boot(&firmware(&[0xbf20, 0x2007, 0xbe00], &[])).unwrap();
+    let pwr = 0x5802_4800;
+    let write = |calc: &mut Calculator, addr, value| {
+        calc.engine
+            .bus_mut()
+            .write(addr, Width::Word, value)
+            .unwrap();
+    };
+    write(&mut calc, 0xe000_ed10, 4); // SLEEPDEEP
+    write(&mut calc, pwr + 0x08, 1); // Backup regulator
+    write(&mut calc, pwr + 0x10, 7); // Standby in all domains
+    write(&mut calc, pwr + 0x28, 0x0002_0001);
+    write(&mut calc, 0x2400_0000, 0xdead_beef);
+    write(&mut calc, 0x3880_0000, 0x1234_5678);
+
+    let boot_pc = calc.engine().cpu().pc();
+    calc.step().unwrap();
+    assert_ne!(calc.engine().cpu().pc(), boot_pc);
+    calc.key(Key::new(8).unwrap(), true);
+    assert_eq!(calc.engine().cpu().pc(), boot_pc);
+    let read = |calc: &Calculator, addr| calc.read_memory(addr, Width::Word).unwrap();
+    assert_eq!(read(&calc, 0x2400_0000), 0);
+    assert_eq!(read(&calc, 0x3880_0000), 0x1234_5678);
+    assert_eq!(read(&calc, pwr + 0x10), 1 << 6);
+    assert_eq!(read(&calc, pwr + 0x24), 1);
+    assert_eq!(read(&calc, pwr + 0x28), 0x0002_0001);
+    write(&mut calc, pwr + 0x10, 1 << 9);
+    assert_eq!(read(&calc, pwr + 0x10), 0);
 }
 
 #[test]
@@ -44,6 +327,15 @@ fn usb_endpoint_nak_is_acknowledged_before_fifo_flush() {
     write(&mut calc, 0x900, (1 << 31) | (1 << 26));
     assert_eq!(read(&calc, 0x908) & (1 << 6), 0);
     assert_eq!(calc.usb_read_in(), UsbPacket::Ack(vec![1, 2, 3, 4]));
+
+    // A guest can arm the next packet before clearing the previous XFRC.
+    write(&mut calc, 0x910, (1 << 19) | 4);
+    write(&mut calc, 0x900, (1 << 31) | (1 << 26));
+    write(&mut calc, 0x1000, 0x0807_0605);
+    assert_eq!(calc.usb_read_in(), UsbPacket::Nak);
+    write(&mut calc, 0x908, 1);
+    assert_eq!(calc.usb_read_in(), UsbPacket::Ack(vec![5, 6, 7, 8]));
+    assert_eq!(read(&calc, 0x908) & 1, 1);
 
     let bulk = (1 << 31) | (2 << 18) | (1 << 15) | 8;
     write(&mut calc, 0xb20, bulk);
@@ -110,8 +402,8 @@ fn usb_control_packets_pass_through_the_guest_fifo_and_restore_manual_power() {
     let fifo = 0x4004_1000;
     // A guest program writes a four-byte response, then stops.
     let program = firmware(
-        &[0x4800, 0x4900, 0x6001, 0xbe00],
-        &[(0, fifo), (1, 0x0200_0104)],
+        &[0xe7fe, 0xbf00, 0x4800, 0x4900, 0x6001, 0xbe00],
+        &[(2, fifo), (3, 0x0200_0104)],
     );
     let mut calc = Calculator::boot(&program).unwrap();
     let base = 0x4004_0000u32;
@@ -142,12 +434,20 @@ fn usb_control_packets_pass_through_the_guest_fifo_and_restore_manual_power() {
     );
     assert_eq!(calc.usb_setup(setup), UsbPacket::Nak);
     assert_ne!(read(&calc, 0x14) & (1 << 12), 0);
-    write(&mut calc, 0x14, 1 << 12);
+    assert_eq!(read(&calc, 0x14) & (1 << 13), 0);
+    calc.set_speed(0);
+    calc.run(Some(640_000)).unwrap();
+    while calc.tick().is_some() {}
     assert_ne!(read(&calc, 0x14) & (1 << 13), 0);
+    // ENUMDNE arrives even if firmware has not acknowledged USBRST.
     write(&mut calc, 0x14, 1 << 13);
+    calc.debug_engine_mut()
+        .set_debug_register(15, 0x0800_000c)
+        .unwrap();
     write(&mut calc, 0xb10, (3 << 29) | (1 << 19) | 24);
     let mut transfer = crate::UsbControl::new(setup, Vec::new()).unwrap();
     assert_eq!(transfer.poll(&mut calc), std::task::Poll::Pending);
+    assert_eq!(read(&calc, 0xb08) & (1 << 3), 0);
     assert_eq!(read(&calc, 0x20), (6 << 17) | (8 << 4));
     assert_eq!(
         read(&calc, 0x1000),
@@ -157,7 +457,9 @@ fn usb_control_packets_pass_through_the_guest_fifo_and_restore_manual_power() {
         read(&calc, 0x1000),
         u32::from_le_bytes(setup[4..].try_into().unwrap())
     );
+    assert_eq!(read(&calc, 0xb08) & (1 << 3), 0);
     assert_eq!(read(&calc, 0x20), 4 << 17);
+    assert_ne!(read(&calc, 0xb08) & (1 << 3), 0);
     assert_eq!(calc.usb_read_in(), UsbPacket::Nak);
 
     write(&mut calc, 0xb08, 1 << 3);
@@ -170,13 +472,67 @@ fn usb_control_packets_pass_through_the_guest_fifo_and_restore_manual_power() {
     assert_eq!(transfer.poll(&mut calc), std::task::Poll::Pending);
     assert_eq!(read(&calc, 0x908) & 1, 1);
 
-    write(&mut calc, 0xb10, 1 << 19);
-    write(&mut calc, 0xb00, 1 << 31);
+    write(&mut calc, 0xb00, 1 << 27);
+    assert_eq!(transfer.poll(&mut calc), std::task::Poll::Pending);
+    write(&mut calc, 0xb00, 1 << 26);
+    assert_eq!(calc.usb_write_out(&[]), UsbPacket::Nak);
     assert_eq!(
         transfer.poll(&mut calc),
         std::task::Poll::Ready(Ok(vec![4, 1, 0, 2]))
     );
     assert_eq!(read(&calc, 0x20), 2 << 17);
+    assert_eq!(read(&calc, 0x20), 3 << 17);
+
+    // Delta flushes RX and clears DOEPTSIZ0 in SET_CONFIGURATION.
+    write(&mut calc, 0x10, 1 << 4);
+    write(&mut calc, 0xb10, 0);
+    write(&mut calc, 0xb00, 1 << 27);
+    assert_eq!(calc.usb_setup(setup), UsbPacket::Nak);
+    write(&mut calc, 0x24, 128);
+    assert_eq!(calc.usb_setup(setup), UsbPacket::Ack(()));
+    assert_eq!(read(&calc, 0x20), (6 << 17) | (8 << 4));
+
+    // Discard the previous request and reproduce a slave-mode DFU control write.
+    write(&mut calc, 0x10, 1 << 4);
+    assert_eq!(
+        calc.usb_setup([0x21, 1, 0, 0, 0, 0, 5, 0]),
+        UsbPacket::Ack(())
+    );
+    assert_eq!(read(&calc, 0x20), (6 << 17) | (8 << 4));
+    read(&calc, 0x1000);
+    read(&calc, 0x1000);
+    assert_eq!(read(&calc, 0x20), 4 << 17);
+    let pointer = [0x21, 0, 0, 3, 0x90];
+    assert_eq!(calc.usb_write_out(&pointer), UsbPacket::Nak);
+    write(&mut calc, 0xb00, 1 << 26);
+    assert_eq!(calc.usb_write_out(&[0; 6]), UsbPacket::Stall);
+    assert_eq!(calc.usb_write_out(&pointer), UsbPacket::Ack(()));
+    assert_eq!(read(&calc, 0x20), (2 << 17) | (5 << 4));
+    assert_eq!(read(&calc, 0x1000), 0x0300_0021);
+    assert_eq!(read(&calc, 0x1000), 0x90);
+    assert_eq!(read(&calc, 0x20), 3 << 17);
+    assert_eq!(calc.usb_write_out(&pointer), UsbPacket::Nak);
+
+    assert_eq!(
+        calc.usb_setup([0x21, 1, 0, 0, 0, 0, 65, 0]),
+        UsbPacket::Ack(())
+    );
+    assert_eq!(read(&calc, 0x20), (6 << 17) | (8 << 4));
+    read(&calc, 0x1000);
+    read(&calc, 0x1000);
+    assert_eq!(read(&calc, 0x20), 4 << 17);
+    write(&mut calc, 0xb10, (1 << 19) | 64);
+    write(&mut calc, 0xb00, (1 << 31) | (1 << 26));
+    assert_eq!(calc.usb_write_out(&[0x55; 64]), UsbPacket::Ack(()));
+    assert_eq!(read(&calc, 0x20), (2 << 17) | (64 << 4));
+    for _ in 0..16 {
+        assert_eq!(read(&calc, 0x1000), 0x5555_5555);
+    }
+    assert_eq!(read(&calc, 0x20), 3 << 17);
+    write(&mut calc, 0xb00, 1 << 26);
+    assert_eq!(calc.usb_write_out(&[0x56]), UsbPacket::Ack(()));
+    assert_eq!(read(&calc, 0x20), (2 << 17) | (1 << 4));
+    assert_eq!(read(&calc, 0x1000), 0x56);
     assert_eq!(read(&calc, 0x20), 3 << 17);
 
     calc.usb_host_detach();
@@ -233,6 +589,14 @@ fn session_restores_running_board_and_resumes_deterministically() {
     assert!(calc.tick().is_some());
 
     let mut bytes = calc.save_session().unwrap();
+    if let Some(path) = std::env::var_os("N120_SESSION_FIXTURE_OUT") {
+        std::fs::write(path, &bytes).unwrap();
+    }
+    if let Some(path) = std::env::var_os("N120_SESSION_FIXTURE_IN") {
+        let imported = std::fs::read(path).unwrap();
+        assert_eq!(imported, bytes, "session bytes differed across platforms");
+        bytes = imported;
+    }
     let mut restored = Calculator::load_session(&bytes).unwrap();
     assert_eq!(restored.save_session().unwrap(), bytes);
     assert!(restored.engine().is_running());
@@ -625,6 +989,38 @@ fn virtual_speed_paces_cycles_and_respects_instruction_limit() {
 }
 
 #[test]
+fn paced_wait_never_jumps_guest_time_past_the_current_budget() {
+    let mut calc = Calculator::boot(&firmware(&[0xbf30, 0xe7fe], &[])).unwrap(); // WFI
+    calc.engine
+        .bus_mut()
+        .write(0xe000_e014, Width::Word, 20_000)
+        .unwrap();
+    calc.engine
+        .bus_mut()
+        .write(0xe000_e010, Width::Word, 7)
+        .unwrap();
+    calc.step().unwrap();
+    assert!(calc.engine().cpu().is_waiting_for_interrupt_or_event());
+
+    // For this speed, the first board tick after run starts is due at time
+    // zero. The second is over four hours away in host time.
+    calc.set_virtual_speed(1e-12).unwrap();
+    let start = calc.cycles();
+    calc.run(None).unwrap();
+    assert!(calc.tick().is_some_and(|delay| !delay.is_zero()));
+    assert_eq!(calc.cycles() - start, 1);
+    assert_eq!(calc.engine().executed(), 1);
+    assert!(calc.engine().cpu().is_waiting_for_interrupt_or_event());
+
+    calc.pause();
+    calc.set_speed(0);
+    calc.run(Some(1)).unwrap();
+    assert_eq!(calc.tick(), None);
+    assert_eq!(calc.cycles() - start, 20_000);
+    assert_eq!(calc.engine().executed(), 1);
+}
+
+#[test]
 fn partial_frame_tracks_changed_rows_and_visibility() {
     let calc = Calculator::boot(&firmware(&[0xbe00], &[])).unwrap();
     let mut pixels = Vec::new();
@@ -767,6 +1163,28 @@ fn gpio_matrix_reports_press_release_and_ghost_connection() {
     assert_eq!(read(&calc) & 6, 4);
     calc.release_keys();
     assert_eq!(read(&calc) & 6, 6);
+}
+
+#[test]
+fn keyboard_revision_override_uses_the_selected_gpio_wiring_after_restore() {
+    let mut image = firmware(&[0xbe00], &[]);
+    image.keyboard_revision = KeyboardRevision::Revised;
+    let mut calc = Calculator::boot(&image).unwrap();
+    let bus = calc.engine.bus_mut();
+    bus.write(0x5802_44e0, Width::Word, 0b101).unwrap(); // GPIOA and GPIOC clocks.
+    bus.write(0x5802_0000, Width::Word, !(2 << 2)).unwrap(); // PA1 drives row zero low.
+    let mut restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    for board in [&mut calc, &mut restored] {
+        let down = Key::new(2).unwrap();
+        board.key(down, true);
+        let columns = board.read_memory(0x5802_0810, Width::Word).unwrap();
+        assert_eq!(columns & ((1 << 3) | (1 << 11)), 1 << 3);
+        board.key(down, false);
+        assert_ne!(
+            board.read_memory(0x5802_0810, Width::Word).unwrap() & (1 << 11),
+            0
+        );
+    }
 }
 
 #[test]

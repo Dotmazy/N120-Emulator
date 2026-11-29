@@ -3,7 +3,7 @@ use crate::{memory::Width, profiles::PeripheralKind};
 
 mod power;
 pub(crate) mod system;
-pub use power::H7Power;
+pub use power::{H7Power, StandbyWake};
 
 /// A change requested by a controller linked to a nonvolatile storage region.
 pub enum StorageOperation {
@@ -16,6 +16,9 @@ pub trait Device: Send {
     fn read(&self, offset: u32) -> u32;
     fn write(&mut self, offset: u32, value: u32, mask: u32);
     fn reset(&mut self);
+
+    /// Service an event scheduled on the machine's virtual cycle clock.
+    fn service_cycle_events(&self) {}
 
     /// Receive an unshifted write to the controlled storage window.
     fn write_storage(&mut self, _offset: u32, _width: Width, _value: u32) {}
@@ -117,6 +120,8 @@ pub struct Rcc {
 }
 
 impl Rcc {
+    const H7_PRESCALER_SHIFTS: [u32; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 6, 7, 8, 9];
+
     pub fn new(kind: PeripheralKind) -> Self {
         let mut rcc = Self {
             kind,
@@ -132,6 +137,55 @@ impl Rcc {
             PeripheralKind::RccH7 => Some(0xe0),
             PeripheralKind::Gpio => None,
         }
+    }
+
+    /// Decode the STM32H7 D1 core clock from its RCC registers and board HSE.
+    pub fn h7_core_frequency(read: impl Fn(u32) -> u32, hse_hz: u32) -> Option<u32> {
+        let hsi_hz = 64_000_000u64 >> ((read(0) >> 3) & 3);
+        let csi_hz = 4_000_000;
+        let hse_hz = u64::from(hse_hz);
+        let sysclk = match (read(0x10) >> 3) & 7 {
+            0 => hsi_hz,
+            1 => csi_hz,
+            2 => hse_hz,
+            3 => {
+                let selector = read(0x28);
+                let input = match selector & 3 {
+                    0 => hsi_hz,
+                    1 => csi_hz,
+                    2 => hse_hz,
+                    _ => return None,
+                };
+                let m = u64::from((selector >> 4) & 63);
+                if m == 0 {
+                    return None;
+                }
+                let dividers = read(0x30);
+                let n = u64::from((dividers & 0x1ff) + 1);
+                let p = u64::from(((dividers >> 9) & 0x7f) + 1);
+                let fraction = if read(0x2c) & 1 != 0 {
+                    u64::from((read(0x34) >> 3) & 0x1fff)
+                } else {
+                    0
+                };
+                input * (n * 8192 + fraction) / (m * p * 8192)
+            }
+            _ => return None,
+        };
+        let prescaler = ((read(0x18) >> 8) & 15) as usize;
+        let hz = u32::try_from(sysclk >> Self::H7_PRESCALER_SHIFTS[prescaler]).ok()?;
+        (hz != 0).then_some(hz)
+    }
+
+    /// Decode the timer kernel clocks on APB1 and APB2.
+    pub fn h7_timer_frequencies(read: impl Fn(u32) -> u32, core_hz: u32) -> [u32; 2] {
+        let hclk = core_hz >> Self::H7_PRESCALER_SHIFTS[(read(0x18) & 15) as usize];
+        let apb = read(0x1c);
+        let timer_shift = if read(0x10) & (1 << 15) == 0 { 1 } else { 2 };
+        [4, 8].map(|offset| {
+            let apb_shift = ((apb >> offset) & 7).saturating_sub(3);
+            hclk >> apb_shift.saturating_sub(timer_shift)
+        })
     }
 }
 

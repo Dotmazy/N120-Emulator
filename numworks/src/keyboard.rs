@@ -10,6 +10,15 @@ use stm32_emulator::{
 const ROWS: [u8; 9] = [1, 0, 2, 3, 6, 7, 8, 10, 15];
 const POWER_SWITCH: Key = Key(8);
 
+/// Select the GPIO wiring of the emulated N120 keyboard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyboardRevision {
+    #[default]
+    Auto,
+    Original,
+    Revised,
+}
+
 /// A physical switch number, with a six-column stride.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Key(u8);
@@ -22,6 +31,67 @@ impl Key {
     pub const fn index(self) -> u8 {
         self.0
     }
+    /// Hit-test the shared calculator artwork at its original pixel coordinates.
+    pub fn from_artwork(x: f32, y: f32) -> Option<Self> {
+        if (119.0..=435.0).contains(&x) && (872.0..=1188.0).contains(&y) {
+            let dx = x - 277.0;
+            let dy = y - 1030.0;
+            if dx * dx + dy * dy <= 18.0 * 18.0 {
+                return None;
+            }
+            return Some(Self(if dx.abs() > dy.abs() {
+                if dx < 0.0 { 0 } else { 3 }
+            } else if dy < 0.0 {
+                1
+            } else {
+                2
+            }));
+        }
+        artwork_keys()
+            .filter(|(index, _)| *index >= 4)
+            .find(|(_, [left, top, width, height])| {
+                (left - 9.0..=left + width + 9.0).contains(&x)
+                    && (top - 12.0..=top + height + 12.0).contains(&y)
+            })
+            .map(|(index, _)| Self(index))
+    }
+}
+
+pub fn artwork_keys() -> impl Iterator<Item = (u8, [f32; 4])> {
+    let navigation = [
+        (0, [133., 982., 112., 94.]),
+        (1, [229., 890., 96., 112.]),
+        (2, [229., 1058., 96., 112.]),
+        (3, [309., 982., 112., 94.]),
+        (6, [503., 907., 158., 103.]),
+        (8, [503., 1043., 158., 105.]),
+        (4, [751., 967., 122., 122.]),
+        (5, [903., 967., 122., 122.]),
+    ];
+    navigation
+        .into_iter()
+        .chain((0..18).map(|i| {
+            (
+                12 + i as u8,
+                [
+                    135. + (i % 6) as f32 * 153.,
+                    1213. + (i / 6) as f32 * 122.,
+                    126.,
+                    86.,
+                ],
+            )
+        }))
+        .chain((0..20).map(|i| {
+            (
+                30 + (i / 5 * 6 + i % 5) as u8,
+                [
+                    136. + (i % 5) as f32 * 184.5,
+                    1584. + (i / 5) as f32 * 137.,
+                    151.,
+                    102.,
+                ],
+            )
+        }))
 }
 
 #[derive(Serialize, Deserialize)]

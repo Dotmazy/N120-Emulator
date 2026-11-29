@@ -4,7 +4,10 @@ use std::sync::{
 };
 
 use crate::snapshot::{self, SnapshotError};
-use crate::{memory::Width, profiles::CpuType};
+use crate::{
+    memory::{CycleEvents, Width},
+    profiles::CpuType,
+};
 use serde::{Deserialize, Serialize};
 
 use super::Device;
@@ -14,6 +17,10 @@ pub(crate) const SIZE: u32 = 0x1000;
 const PENDSV_SET: u32 = 1 << 28;
 const PENDSV_CLEAR: u32 = 1 << 27;
 const ACTIVE_EXCEPTION: u32 = 0x1ff;
+const CLOCKED_STATE: &[u8] = b"SYST2";
+const LEVEL_STATE: &[u8] = b"SYST3";
+const DWT_STATE: &[u8] = b"DWT2";
+const TRACE_ENABLE: u32 = 1 << 24;
 
 /// Cortex-M system control, NVIC and SysTick. MPU state is readable configuration.
 #[derive(Clone)]
@@ -22,7 +29,7 @@ pub(crate) struct System {
     vector_base: u32,
     cycles: Arc<AtomicU64>,
     state: Arc<Mutex<Registers>>,
-    next_interrupt_check: Arc<AtomicU64>,
+    cycle_events: CycleEvents,
     reset_requested: Arc<AtomicBool>,
 }
 
@@ -34,14 +41,28 @@ struct Registers {
     mpu_region: usize,
     mpu: [[u32; 2]; 16],
     systick: SysTick,
+    #[serde(skip)]
+    systick_clock: SysTickClock,
     enabled: [u32; 8],
     pending: [u32; 8],
+    #[serde(skip)]
+    asserted: [u32; 8],
     #[serde(with = "snapshot::array")]
     priority: [u32; 60],
     demcr: u32,
+    #[serde(skip)]
+    dwt: DwtCounter,
     fpccr: u32,
     fpdscr: u32,
     event: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct DwtCounter {
+    control: u32,
+    value: u32,
+    origin: u64,
+    legacy_board_origin: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,6 +73,54 @@ struct SysTick {
     origin: u64,
     overflow: bool,
     pending: bool,
+}
+
+/// Convert the board's monotonic ticks to the clock feeding SysTick.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct SysTickClock {
+    board_origin: u64,
+    core_origin: u64,
+    fraction: u64,
+    board_hz: u32,
+    core_hz: u32,
+}
+
+impl Default for SysTickClock {
+    fn default() -> Self {
+        Self {
+            board_origin: 0,
+            core_origin: 0,
+            fraction: 0,
+            board_hz: 1,
+            core_hz: 1,
+        }
+    }
+}
+
+impl SysTickClock {
+    fn elapsed_scaled(self, now: u64) -> u128 {
+        u128::from(now.saturating_sub(self.board_origin)) * u128::from(self.core_hz)
+            + u128::from(self.fraction)
+    }
+
+    fn now(self, now: u64) -> u64 {
+        let elapsed = self.elapsed_scaled(now) / u128::from(self.board_hz);
+        self.core_origin
+            .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX))
+    }
+
+    fn board_deadline(self, core_deadline: u64) -> u64 {
+        if core_deadline == u64::MAX {
+            return u64::MAX;
+        }
+        let scaled =
+            u128::from(core_deadline.saturating_sub(self.core_origin)) * u128::from(self.board_hz);
+        let elapsed = scaled
+            .saturating_sub(u128::from(self.fraction))
+            .div_ceil(u128::from(self.core_hz));
+        self.board_origin
+            .saturating_add(u64::try_from(elapsed).unwrap_or(u64::MAX))
+    }
 }
 
 impl Registers {
@@ -72,14 +141,46 @@ impl Registers {
                 overflow: false,
                 pending: false,
             },
+            systick_clock: SysTickClock::default(),
             enabled: [0; 8],
             pending: [0; 8],
+            asserted: [0; 8],
             priority: [0; 60],
             demcr: 0,
+            dwt: DwtCounter::default(),
             fpccr: 0xc000_0000,
             fpdscr: 0,
             event: false,
         }
+    }
+
+    fn update_systick(&mut self, now: u64) {
+        self.systick.update(self.systick_clock.now(now));
+    }
+
+    fn systick_deadline(&self) -> u64 {
+        self.systick_clock
+            .board_deadline(self.systick.interrupt_deadline())
+    }
+
+    fn dwt_counter(&self, now: u64) -> u32 {
+        if self.demcr & TRACE_ENABLE == 0 || self.dwt.control & 1 == 0 {
+            return self.dwt.value;
+        }
+        let time = if self.dwt.legacy_board_origin {
+            now
+        } else {
+            self.systick_clock.now(now)
+        };
+        self.dwt
+            .value
+            .wrapping_add(time.saturating_sub(self.dwt.origin) as u32)
+    }
+
+    fn latch_dwt_counter(&mut self, now: u64) {
+        self.dwt.value = self.dwt_counter(now);
+        self.dwt.origin = self.systick_clock.now(now);
+        self.dwt.legacy_board_origin = false;
     }
 }
 
@@ -131,13 +232,18 @@ impl SysTick {
 }
 
 impl System {
-    pub(crate) fn new(cpu: CpuType, vector_base: u32, cycles: Arc<AtomicU64>) -> Self {
+    pub(crate) fn new(
+        cpu: CpuType,
+        vector_base: u32,
+        cycles: Arc<AtomicU64>,
+        cycle_events: CycleEvents,
+    ) -> Self {
         Self {
             cpu,
             vector_base,
             cycles,
             state: Arc::new(Mutex::new(Registers::new(vector_base))),
-            next_interrupt_check: Arc::new(AtomicU64::new(u64::MAX)),
+            cycle_events,
             reset_requested: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -151,6 +257,34 @@ impl System {
         true
     }
 
+    pub(crate) fn set_systick_clock(&self, board_hz: u32, core_hz: u32) {
+        if board_hz == 0 || core_hz == 0 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let old = state.systick_clock;
+        if (old.board_hz == board_hz && old.core_hz == core_hz)
+            || (old.board_hz == old.core_hz && board_hz == core_hz)
+        {
+            return;
+        }
+        let now = self.cycles.load(Ordering::Relaxed);
+        if state.dwt.legacy_board_origin {
+            state.latch_dwt_counter(now);
+        }
+        let core_now = old.now(now);
+        state.systick.update(core_now);
+        let fraction = old.elapsed_scaled(now) % u128::from(old.board_hz);
+        state.systick_clock = SysTickClock {
+            board_origin: now,
+            core_origin: core_now,
+            fraction: (fraction * u128::from(board_hz) / u128::from(old.board_hz)) as u64,
+            board_hz,
+            core_hz,
+        };
+        self.update_interrupt_check(&state);
+    }
+
     fn update_interrupt_check(&self, state: &Registers) {
         let pending = state.systick.pending
             || state.scb[1] & PENDSV_SET != 0
@@ -159,24 +293,33 @@ impl System {
                 .iter()
                 .zip(state.pending)
                 .any(|(enabled, pending)| enabled & pending != 0);
-        let deadline = if pending {
-            0
-        } else {
-            state.systick.interrupt_deadline()
-        };
-        self.next_interrupt_check.store(deadline, Ordering::Release);
+        let deadline = if pending { 0 } else { state.systick_deadline() };
+        self.cycle_events.interrupt_check.store(
+            deadline.min(self.cycle_events.deadline()),
+            Ordering::Release,
+        );
     }
 
-    pub(crate) fn pending_exception(&self, basepri: u8, current: u16) -> Option<(u32, u16)> {
+    pub(crate) fn ticks(&self) -> u64 {
+        self.cycles.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn pending_exception_at(
+        &self,
+        basepri: u8,
+        current: u16,
+        now: u64,
+    ) -> Option<(u32, u16)> {
         // SysTick count and COUNTFLAG also catch up on MMIO access. Until its
         // next interrupt deadline, only a newly pending interrupt needs a scan.
-        let deadline = self.next_interrupt_check.load(Ordering::Acquire);
-        let now = self.cycles.load(Ordering::Relaxed);
+        let deadline = self.cycle_events.interrupt_check.load(Ordering::Acquire);
         if now < deadline {
             return None;
         }
         let mut state = self.state.lock().unwrap();
-        state.systick.update(now);
+        if now >= state.systick_deadline() {
+            state.update_systick(now);
+        }
         let mut best = state
             .systick
             .pending
@@ -204,8 +347,10 @@ impl System {
             }
         }
         if best.is_none() {
-            self.next_interrupt_check
-                .store(state.systick.interrupt_deadline(), Ordering::Release);
+            self.cycle_events.interrupt_check.store(
+                state.systick_deadline().min(self.cycle_events.deadline()),
+                Ordering::Release,
+            );
         }
         let current_priority = match current {
             0 => None,
@@ -241,7 +386,16 @@ impl System {
 
     pub(crate) fn set_active_exception(&self, number: u16) {
         let mut state = self.state.lock().unwrap();
+        let previous = state.scb[1] & ACTIVE_EXCEPTION;
         state.scb[1] = (state.scb[1] & !ACTIVE_EXCEPTION) | u32::from(number);
+        if (16..256).contains(&previous) && previous != u32::from(number) {
+            let irq = (previous - 16) as usize;
+            let bit = 1 << (irq % 32);
+            if state.asserted[irq / 32] & bit != 0 {
+                state.pending[irq / 32] |= bit;
+                self.update_interrupt_check(&state);
+            }
+        }
     }
 
     pub(crate) fn vector_base(&self) -> u32 {
@@ -295,23 +449,23 @@ impl System {
         std::mem::take(&mut self.state.lock().unwrap().event)
     }
 
-    pub(crate) fn advance_sleep(&mut self) {
+    pub(crate) fn advance_sleep(&mut self, idle_ticks: u64, pace_deadline: Option<u64>) {
         let mut state = self.state.lock().unwrap();
         let now = self.cycles.load(Ordering::Relaxed);
-        state.systick.update(now);
-        let timer = &state.systick;
-        let divider = if timer.control & 4 != 0 { 1 } else { 8 };
-        let ticks = if timer.control & 3 == 3 && timer.reload != 0 {
-            (if timer.current == 0 {
-                u64::from(timer.reload) + 1
-            } else {
-                u64::from(timer.current)
-            }) * divider
+        state.update_systick(now);
+        let deadline = state.systick_deadline().min(self.cycle_events.deadline());
+        let ticks = if deadline != u64::MAX {
+            deadline.saturating_sub(now)
         } else {
-            1
+            idle_ticks
         };
+        // The current tick is due. Stop fast-forwarding at the first tick
+        // outside the host pacing budget, leaving guest deadlines intact.
+        let due_ticks =
+            pace_deadline.map_or(u64::MAX, |due| due.wrapping_sub(now).saturating_add(1));
+        let advance = ticks.clamp(1, 32_768).min(due_ticks);
         self.cycles
-            .store(now.wrapping_add(ticks.clamp(1, 32_768)), Ordering::Relaxed);
+            .store(now.wrapping_add(advance), Ordering::Relaxed);
     }
 
     pub(crate) fn pend_irq(&self, irq: u8) {
@@ -319,6 +473,24 @@ impl System {
             let mut state = self.state.lock().unwrap();
             state.pending[usize::from(irq) / 32] |= 1 << (irq % 32);
             self.update_interrupt_check(&state);
+        }
+    }
+
+    pub(crate) fn set_irq_level(&self, irq: u8, high: bool) {
+        if irq >= 240 {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let index = usize::from(irq) / 32;
+        let bit = 1 << (irq % 32);
+        if high {
+            if state.asserted[index] & bit == 0 {
+                state.asserted[index] |= bit;
+                state.pending[index] |= bit;
+                self.update_interrupt_check(&state);
+            }
+        } else {
+            state.asserted[index] &= !bit;
         }
     }
 
@@ -341,7 +513,7 @@ impl System {
                 }
             }
             0x10 | 0x18 => {
-                state.systick.update(self.cycles.load(Ordering::Relaxed));
+                state.update_systick(self.cycles.load(Ordering::Relaxed));
                 self.update_interrupt_check(&state);
                 if offset == 0x18 {
                     return state.systick.current;
@@ -375,15 +547,38 @@ impl System {
 
 impl Device for System {
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::encode(&*self.state.lock().unwrap())
+        let state = self.state.lock().unwrap();
+        let mut bytes = LEVEL_STATE.to_vec();
+        bytes.extend(snapshot::encode(&(
+            &*state,
+            state.systick_clock,
+            state.asserted,
+        ))?);
+        Ok(bytes)
     }
 
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        let restored: Registers = snapshot::decode(bytes)?;
+        let (mut restored, clock, asserted): (Registers, SysTickClock, [u32; 8]) =
+            if let Some(versioned) = bytes.strip_prefix(LEVEL_STATE) {
+                snapshot::decode(versioned)?
+            } else if let Some(versioned) = bytes.strip_prefix(CLOCKED_STATE) {
+                let (registers, clock) = snapshot::decode(versioned)?;
+                (registers, clock, [0; 8])
+            } else {
+                (snapshot::decode(bytes)?, SysTickClock::default(), [0; 8])
+            };
+        if clock.core_hz == 0 || clock.board_hz == 0 || clock.fraction >= u64::from(clock.board_hz)
+        {
+            return Err(SnapshotError("invalid SysTick clock".into()));
+        }
+        restored.systick_clock = clock;
+        restored.asserted = asserted;
         if restored.mpu_region >= restored.mpu.len() {
             return Err(SnapshotError("invalid MPU region selection".into()));
         }
         let mut state = self.state.lock().unwrap();
+        // The separately mapped DWT device restores its own snapshot.
+        restored.dwt = std::mem::take(&mut state.dwt);
         *state = restored;
         self.reset_requested
             .store(state.scb[3] & (1 << 2) != 0, Ordering::Relaxed);
@@ -402,7 +597,16 @@ impl Device for System {
             0x100..=0x11c => state.enabled[((offset - 0x100) / 4) as usize] |= value & mask,
             0x180..=0x19c => state.enabled[((offset - 0x180) / 4) as usize] &= !(value & mask),
             0x200..=0x21c => state.pending[((offset - 0x200) / 4) as usize] |= value & mask,
-            0x280..=0x29c => state.pending[((offset - 0x280) / 4) as usize] &= !(value & mask),
+            0x280..=0x29c => {
+                let index = ((offset - 0x280) / 4) as usize;
+                let active = (state.scb[1] & ACTIVE_EXCEPTION).checked_sub(16);
+                let active_mask = active
+                    .filter(|irq| *irq as usize / 32 == index)
+                    .map_or(0, |irq| 1 << (irq % 32));
+                let still_asserted = state.asserted[index] & !active_mask;
+                state.pending[index] =
+                    (state.pending[index] & !(value & mask)) | (still_asserted & value & mask);
+            }
             0x400..=0x4ec => {
                 let register = &mut state.priority[((offset - 0x400) / 4) as usize];
                 *register = merge(*register)
@@ -417,7 +621,7 @@ impl Device for System {
                 state.pending[irq / 32] |= 1 << (irq % 32);
             }
             0x10 | 0x14 | 0x18 => {
-                let now = self.cycles.load(Ordering::Relaxed);
+                let now = state.systick_clock.now(self.cycles.load(Ordering::Relaxed));
                 let timer = &mut state.systick;
                 timer.update(now);
                 match offset {
@@ -470,7 +674,13 @@ impl Device for System {
                 let cell = &mut state.mpu[region][usize::from(offset == 0xda0)];
                 *cell = merge(*cell);
             }
-            0xdfc => state.demcr = merge(state.demcr),
+            0xdfc => {
+                let next = merge(state.demcr);
+                if (next ^ state.demcr) & TRACE_ENABLE != 0 {
+                    state.latch_dwt_counter(self.ticks());
+                }
+                state.demcr = next;
+            }
             0xf34 if self.cpu == CpuType::CortexM7 => {
                 state.fpccr = merge(state.fpccr) & 0xc000_0000
             }
@@ -497,71 +707,66 @@ impl Device for System {
 
 pub(crate) struct Dwt {
     system: System,
-    control: u32,
-    base: u32,
-    origin: u64,
 }
 
 impl Dwt {
     pub(crate) fn new(system: System) -> Self {
-        Self {
-            system,
-            control: 0,
-            base: 0,
-            origin: 0,
-        }
-    }
-
-    fn counter(&self) -> u32 {
-        let elapsed = self
-            .system
-            .cycles
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.origin);
-        let trace = self.system.state.lock().unwrap().demcr & (1 << 24) != 0;
-        if trace && self.control & 1 != 0 {
-            self.base.wrapping_add(elapsed as u32)
-        } else {
-            self.base
-        }
+        Self { system }
     }
 }
 
 impl Device for Dwt {
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::encode(&(self.control, self.base, self.origin))
+        let state = self.system.state.lock().unwrap();
+        let mut bytes = DWT_STATE.to_vec();
+        bytes.extend(snapshot::encode(&state.dwt)?);
+        Ok(bytes)
     }
 
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        (self.control, self.base, self.origin) = snapshot::decode(bytes)?;
+        // Older snapshots used an untagged tuple with an anchor in board ticks.
+        let counter = if bytes.len() == 16 {
+            let (control, value, origin) = snapshot::decode(bytes)?;
+            DwtCounter {
+                control,
+                value,
+                origin,
+                legacy_board_origin: true,
+            }
+        } else {
+            let payload = bytes
+                .strip_prefix(DWT_STATE)
+                .ok_or_else(|| SnapshotError("invalid DWT state".into()))?;
+            snapshot::decode(payload)?
+        };
+        self.system.state.lock().unwrap().dwt = counter;
         Ok(())
     }
 
     fn read(&self, offset: u32) -> u32 {
+        let state = self.system.state.lock().unwrap();
         match offset {
-            0 => self.control,
-            4 => self.counter(),
+            0 => state.dwt.control,
+            4 => state.dwt_counter(self.system.ticks()),
             _ => 0,
         }
     }
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
+        let mut state = self.system.state.lock().unwrap();
         match offset {
             0 => {
-                self.base = self.counter();
-                self.origin = self.system.cycles.load(Ordering::Relaxed);
-                self.control = (self.control & !mask) | (value & mask);
+                state.latch_dwt_counter(self.system.ticks());
+                state.dwt.control = (state.dwt.control & !mask) | (value & mask);
             }
             4 => {
-                self.base = (self.counter() & !mask) | (value & mask);
-                self.origin = self.system.cycles.load(Ordering::Relaxed);
+                state.latch_dwt_counter(self.system.ticks());
+                state.dwt.value = (state.dwt.value & !mask) | (value & mask);
             }
             _ => {}
         }
     }
     fn reset(&mut self) {
-        self.control = 0;
-        self.base = 0;
-        self.origin = 0;
+        self.system.state.lock().unwrap().dwt = DwtCounter::default();
     }
 }
 
@@ -570,28 +775,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_dwt_snapshot_keeps_its_value_when_switching_to_the_core_clock() {
+        let cycles = Arc::new(AtomicU64::new(100));
+        let mut system = System::new(
+            CpuType::CortexM7,
+            0x0800_0000,
+            cycles.clone(),
+            CycleEvents::new(),
+        );
+        let mut dwt = Dwt::new(system.clone());
+        system.write(0xdfc, TRACE_ENABLE, u32::MAX);
+        let legacy = snapshot::encode(&(1u32, 10u32, 60u64)).unwrap();
+        dwt.restore_state(&legacy).unwrap();
+        assert_eq!(dwt.read(4), 50);
+        system.set_systick_clock(64_000_000, 128_000_000);
+        assert_eq!(dwt.read(4), 50);
+        let system_snapshot = system.save_state().unwrap();
+        system.restore_state(&system_snapshot).unwrap();
+        assert_eq!(dwt.read(4), 50);
+        cycles.store(104, Ordering::Relaxed);
+        assert_eq!(dwt.read(4), 58);
+    }
+
+    #[test]
     fn systick_deadline_survives_register_reads_and_external_interrupts() {
         let cycles = Arc::new(AtomicU64::new(0));
         let vectors = 0x0800_0000;
-        let mut system = System::new(CpuType::CortexM7, vectors, cycles.clone());
+        let mut system = System::new(
+            CpuType::CortexM7,
+            vectors,
+            cycles.clone(),
+            CycleEvents::new(),
+        );
         system.write(0x14, 3, u32::MAX);
         system.write(0x10, 3, u32::MAX); // Enable with the divided clock.
         system.write(0x100, 1, u32::MAX);
 
         cycles.store(10, Ordering::Relaxed);
         assert_eq!(system.read(0x18), 3);
-        assert_eq!(system.pending_exception(0, 0), None);
+        assert_eq!(system.pending_exception_at(0, 0, system.ticks()), None);
         system.pend_irq(0);
-        assert_eq!(system.pending_exception(0, 0), Some((vectors, 16)));
+        assert_eq!(
+            system.pending_exception_at(0, 0, system.ticks()),
+            Some((vectors, 16))
+        );
         system.ack_exception(16);
 
         let saved = system.save_state().unwrap();
         system.reset();
         system.restore_state(&saved).unwrap();
         cycles.store(31, Ordering::Relaxed);
-        assert_eq!(system.pending_exception(0, 0), None);
+        assert_eq!(system.pending_exception_at(0, 0, system.ticks()), None);
         cycles.store(32, Ordering::Relaxed);
-        assert_eq!(system.pending_exception(0, 0), Some((vectors, 15)));
+        assert_eq!(
+            system.pending_exception_at(0, 0, system.ticks()),
+            Some((vectors, 15))
+        );
         assert_eq!(system.read(0x10), (1 << 16) | 3);
         assert_eq!(system.read(0x10), 3);
     }

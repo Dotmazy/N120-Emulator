@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
 use crate::{
-    memory::{Bus, MemoryError, Width},
+    memory::{Bus, MemoryError, WatchpointHit, Watchpoints, Width},
     profiles::CpuType,
 };
 use decode::{Adjust, Alu, Instruction, Operand};
@@ -70,6 +70,7 @@ pub enum StepOutcome {
     Waiting,
     ExceptionTaken,
     Breakpoint(u8),
+    DebugBreakpoint,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -199,6 +200,10 @@ impl Cpu {
         registers[13] = self.sp();
         registers
     }
+
+    pub fn is_waiting_for_interrupt_or_event(&self) -> bool {
+        self.wait_for_event.is_some()
+    }
     pub fn xpsr(&self) -> u32 {
         self.xpsr | (u32::from(self.it & 3) << 25) | (u32::from(self.it & 0xfc) << 8)
     }
@@ -218,16 +223,40 @@ impl Cpu {
         self.registers[15]
     }
 
-    pub fn step(&mut self, bus: &mut Bus) -> Result<StepOutcome, CpuError> {
-        self.step_cached(bus, None)
+    pub(crate) fn set_debug_register(
+        &mut self,
+        index: usize,
+        value: u32,
+    ) -> Result<(), &'static str> {
+        match index {
+            0..=15 => {
+                self.write(index, value);
+                if index == 15 {
+                    self.wait_for_event = None;
+                }
+            }
+            25 if value & T != 0 && (value ^ self.xpsr) & 0x1ff == 0 => {
+                self.xpsr = value & (N | Z | C | V | T | Q | 0x1ff);
+                self.it = (((value >> 25) & 3) | ((value >> 8) & 0xfc)) as u8;
+            }
+            _ => return Err("invalid register or processor state"),
+        }
+        Ok(())
     }
 
-    pub(crate) fn step_cached(
+    pub fn step(&mut self, bus: &mut Bus) -> Result<StepOutcome, CpuError> {
+        self.step_cached(bus, None, 1, |_| (false, None))
+    }
+
+    pub(crate) fn step_cached<'a>(
         &mut self,
         bus: &mut Bus,
         cache: Option<&mut DecodeCache>,
+        idle_ticks: u64,
+        debug_points: impl FnOnce(u32) -> (bool, Option<&'a Watchpoints>),
     ) -> Result<StepOutcome, CpuError> {
-        let result = self.step_instruction(bus, cache);
+        let _sample = crate::perf::instruction();
+        let result = self.step_instruction(bus, cache, idle_ticks, debug_points);
         let active = (self.xpsr & 0x1ff) as u16;
         match result {
             Err(error)
@@ -278,15 +307,18 @@ impl Cpu {
         }
     }
 
-    fn step_instruction(
+    fn step_instruction<'a>(
         &mut self,
         bus: &mut Bus,
         cache: Option<&mut DecodeCache>,
+        idle_ticks: u64,
+        debug_points: impl FnOnce(u32) -> (bool, Option<&'a Watchpoints>),
     ) -> Result<StepOutcome, CpuError> {
+        let interrupt_sample = crate::perf::scope(crate::perf::Area::Interrupts);
         let pending = bus.pending_exception(self.basepri, (self.xpsr & 0x1ff) as u16);
         if let Some(event) = self.wait_for_event {
             if pending.is_none() && !(event && bus.take_event()) {
-                bus.advance_sleep();
+                bus.advance_sleep(idle_ticks);
                 return Ok(StepOutcome::Waiting);
             }
             if event {
@@ -299,25 +331,63 @@ impl Cpu {
         {
             self.enter_exception(bus, vectors, number)?;
         }
+        interrupt_sample.finish();
         let pc = self.pc();
-        let first = bus.fetch(pc)?;
-        let second = if decode::is_wide(first) {
+        let (breakpoint, watchpoints) = debug_points(pc);
+        if breakpoint {
+            return Ok(StepOutcome::DebugBreakpoint);
+        }
+        let fetch_sample = crate::perf::scope(crate::perf::Area::Fetch);
+        let (first, mut second) = bus.fetch_instruction(pc, decode::is_wide)?;
+        if second.is_none() && decode::is_wide(first) {
             let next = pc.checked_add(2).ok_or(CpuError::Misaligned(pc))?;
-            Some(bus.fetch(next)?)
-        } else {
-            None
-        };
+            second = Some(bus.fetch(next)?);
+        }
+        fetch_sample.finish();
+        let decode_sample = crate::perf::scope(crate::perf::Area::Decode);
         let unsupported = || CpuError::Unsupported { pc, first, second };
-        let mut next = self.clone();
-        next.registers[15] = pc.wrapping_add(if second.is_some() { 4 } else { 2 });
-        if self.it != 0 {
-            next.it = if self.it & 7 == 0 {
-                0
+        let next_pc = pc.wrapping_add(if second.is_some() { 4 } else { 2 });
+        let old_it = self.it;
+        let next_it = if old_it & 7 == 0 {
+            0
+        } else {
+            (old_it & 0xe0) | ((old_it << 1) & 0x1f)
+        };
+        if old_it != 0 && !self.condition_met(old_it >> 4) {
+            self.registers[15] = next_pc;
+            self.it = next_it;
+            bus.instruction_retired();
+            return Ok(StepOutcome::Executed);
+        }
+        // These Thumb encodings can run directly after IT and breakpoint
+        // checks. In handler mode, keep the exception-return path for PC
+        // values that may unstack an exception frame.
+        let stack_word = first >> 12 == 9 && watchpoints.is_none();
+        let conditional_branch = (0xd000..=0xddff).contains(&first);
+        let short_arithmetic = first >> 11 == 3 || first >> 12 == 3 || first & 0xffc0 == 0x4280;
+        if first == 0xbf00 || stack_word || conditional_branch || short_arithmetic {
+            let destination = if conditional_branch && self.condition_met((first >> 8 & 15) as u8) {
+                let displacement = i32::from(first as i8) * 2;
+                pc.wrapping_add(4).wrapping_add_signed(displacement)
             } else {
-                (self.it & 0xe0) | ((self.it << 1) & 0x1f)
+                next_pc
             };
-            if !self.condition_met(self.it >> 4) {
-                *self = next;
+            if self.xpsr & 0x1ff == 0 || !is_exception_return(destination) {
+                decode_sample.finish();
+                let _execution_sample = crate::perf::scope(crate::perf::Area::Execute);
+                if stack_word {
+                    self.stack_word(
+                        bus,
+                        usize::from((first >> 8) & 7),
+                        u32::from(first & 0xff) * 4,
+                        first & 0x800 != 0,
+                    )?;
+                }
+                if short_arithmetic {
+                    self.thumb_arithmetic(first, old_it == 0);
+                }
+                self.registers[15] = destination;
+                self.it = next_it;
                 bus.instruction_retired();
                 return Ok(StepOutcome::Executed);
             }
@@ -341,10 +411,175 @@ impl Cpu {
         {
             *flags = false;
         }
-        let outcome = next.execute(bus, pc, instruction, unsupported)?;
-        if next.xpsr & 0x1ff != 0
-            && matches!(next.pc() | 0x10, 0xffff_fff0 | 0xffff_fff8 | 0xffff_fffc)
+        decode_sample.finish();
+        let _execution_sample = crate::perf::scope(crate::perf::Area::Execute);
+        if let Some(watchpoints) = watchpoints
+            && let Some(hit) = self.watchpoint(watchpoints, bus, pc, instruction)
         {
+            watchpoints.record_hit(hit);
+            return Ok(StepOutcome::DebugBreakpoint);
+        }
+        // These instructions cannot fault after committing a CPU register write.
+        // Handler mode retains the full transaction for exception return.
+        if self.xpsr & 0x1ff == 0
+            && matches!(
+                instruction,
+                Instruction::Alu { .. }
+                    | Instruction::Branch { .. }
+                    | Instruction::CompareBranch { .. }
+                    | Instruction::Transfer { .. }
+                    | Instruction::WideTransfer { .. }
+            )
+        {
+            self.registers[15] = next_pc;
+            self.it = next_it;
+            let result = self.execute(bus, pc, instruction, unsupported);
+            if result.is_err() {
+                self.registers[15] = pc;
+                self.it = old_it;
+            } else {
+                bus.instruction_retired();
+            }
+            return result;
+        }
+        self.execute_transaction(bus, instruction, unsupported, next_pc, next_it)
+    }
+
+    // Inspect the entire instruction before any transfer has a side effect.
+    #[cold]
+    fn watchpoint(
+        &self,
+        watchpoints: &Watchpoints,
+        bus: &Bus,
+        pc: u32,
+        instruction: Instruction,
+    ) -> Option<WatchpointHit> {
+        use float::FloatInstruction;
+
+        let register = |base| self.operand_register(base, pc);
+        let base_address = |base| {
+            let value = register(base);
+            if base == 15 { value & !3 } else { value }
+        };
+        let words = |address, count, load| {
+            if address & 3 != 0 {
+                return None;
+            }
+            watchpoints.match_access(bus, address, Width::Word, count, load)
+        };
+        match instruction {
+            Instruction::Transfer {
+                base,
+                offset,
+                width,
+                load,
+                ..
+            } => {
+                let address = base_address(base).wrapping_add(self.operand(offset, pc));
+                if self.kind == CpuType::CortexM0 && !address.is_multiple_of(width.bytes()) {
+                    return None;
+                }
+                watchpoints.match_access(bus, address, width, 1, load)
+            }
+            Instruction::WideTransfer {
+                base,
+                offset,
+                width,
+                load,
+                add,
+                pre,
+                ..
+            } => {
+                let address = base_address(base);
+                let offset = self.operand(offset, pc);
+                let address = match (pre, add) {
+                    (true, true) => address.wrapping_add(offset),
+                    (true, false) => address.wrapping_sub(offset),
+                    (false, _) => address,
+                };
+                watchpoints.match_access(bus, address, width, 1, load)
+            }
+            Instruction::DualTransfer {
+                base,
+                offset,
+                load,
+                pre,
+                ..
+            } => {
+                let address = base_address(base).wrapping_add(if pre { offset } else { 0 });
+                words(address, 2, load)
+            }
+            Instruction::TableBranch { base, index, half } => {
+                let width = if half { Width::Half } else { Width::Byte };
+                let address =
+                    register(base).wrapping_add(self.registers[index].wrapping_mul(width.bytes()));
+                watchpoints.match_access(bus, address, width, 1, true)
+            }
+            Instruction::Stack { registers, pop } => {
+                let count = registers.count_ones();
+                let address = if pop {
+                    self.sp()
+                } else {
+                    self.sp().wrapping_sub(count * 4)
+                };
+                words(address, count, pop)
+            }
+            Instruction::Multiple {
+                registers,
+                base,
+                load,
+            } => words(self.registers[base], registers.count_ones(), load),
+            Instruction::WideMultiple {
+                registers,
+                base,
+                load,
+                decrement,
+                ..
+            } => {
+                let count = registers.count_ones();
+                let address = register(base).wrapping_sub(if decrement { count * 4 } else { 0 });
+                words(address, count, load)
+            }
+            Instruction::Float(FloatInstruction::Multiple {
+                base,
+                words: count,
+                load,
+                decrement,
+                ..
+            }) if bus.fpu_enabled() => {
+                let count = count as u32;
+                let address = register(base).wrapping_sub(if decrement { count * 4 } else { 0 });
+                watchpoints.match_access(bus, address, Width::Word, count, load)
+            }
+            Instruction::Float(FloatInstruction::Load {
+                base,
+                offset,
+                double,
+                load,
+                ..
+            }) if bus.fpu_enabled() => words(
+                base_address(base).wrapping_add(offset),
+                1 + u32::from(double),
+                load,
+            ),
+            _ => None,
+        }
+    }
+
+    #[inline(never)]
+    fn execute_transaction(
+        &mut self,
+        bus: &mut Bus,
+        instruction: Instruction,
+        unsupported: impl Fn() -> CpuError,
+        next_pc: u32,
+        next_it: u8,
+    ) -> Result<StepOutcome, CpuError> {
+        let mut next = self.clone();
+        next.registers[15] = next_pc;
+        next.it = next_it;
+        let outcome = next.execute(bus, self.pc(), instruction, unsupported)?;
+        if next.xpsr & 0x1ff != 0 && is_exception_return(next.pc()) {
             next.return_from_interrupt(bus)?;
         }
         *self = next;
@@ -495,6 +730,26 @@ impl Cpu {
             15 => self.registers[15] = value & !1,
             _ => self.registers[register] = value,
         }
+    }
+
+    #[inline]
+    fn stack_word(
+        &mut self,
+        bus: &mut Bus,
+        reg: usize,
+        offset: u32,
+        load: bool,
+    ) -> Result<(), CpuError> {
+        let address = self.sp().wrapping_add(offset);
+        if self.kind == CpuType::CortexM0 && address & 3 != 0 {
+            return Err(CpuError::Misaligned(address));
+        }
+        if load {
+            self.registers[reg] = bus.read(address, Width::Word)?;
+        } else {
+            bus.write(address, Width::Word, self.registers[reg])?;
+        }
+        Ok(())
     }
 
     fn exchange(&mut self, target: u32) -> Result<(), CpuError> {
@@ -746,11 +1001,34 @@ impl Cpu {
                     Adjust::Uxtb => value & 0xff,
                     Adjust::Rev => value.swap_bytes(),
                     Adjust::Rev16 => value.swap_bytes().rotate_left(16),
+                    Adjust::Rbit => value.reverse_bits(),
                     Adjust::Revsh => (value as u16).swap_bytes() as i16 as i32 as u32,
                 };
                 let result =
                     result.wrapping_add(add.map_or(0, |register| self.registers[register]));
                 self.write(dst, result);
+            }
+            Instruction::SaturatingArithmetic {
+                dst,
+                lhs,
+                rhs,
+                double,
+                subtract,
+            } => {
+                let lhs = i64::from(self.registers[lhs] as i32);
+                let rhs = i64::from(self.registers[rhs] as i32) << u32::from(double);
+                let clamp = |value: i64| value.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+                let operand = clamp(rhs);
+                let result = if subtract {
+                    lhs - operand
+                } else {
+                    lhs + operand
+                };
+                let saturated = clamp(result);
+                if operand != rhs || saturated != result {
+                    self.xpsr |= Q;
+                }
+                self.write(dst, saturated as u32);
             }
             Instruction::WideMove { dst, imm, top } => {
                 let value = if top {
@@ -973,6 +1251,36 @@ impl Cpu {
         self.xpsr = (self.xpsr & !mask) | (value & mask);
     }
 
+    fn thumb_arithmetic(&mut self, first: u16, flags: bool) {
+        let low = |shift: u32| usize::from((first >> shift) & 7);
+        if first >> 11 == 3 {
+            let operand = low(6);
+            let right = if first & 0x400 == 0 {
+                self.registers[operand]
+            } else {
+                operand as u32
+            };
+            let op = if first & 0x200 == 0 {
+                Alu::Add
+            } else {
+                Alu::Sub
+            };
+            self.alu(op, low(0), self.registers[low(3)], right, flags);
+        } else if first >> 12 == 3 {
+            let dst = low(8);
+            let op = if first & 0x800 == 0 {
+                Alu::Add
+            } else {
+                Alu::Sub
+            };
+            self.alu(op, dst, self.registers[dst], u32::from(first as u8), flags);
+        } else {
+            let left = self.registers[low(0)];
+            let right = self.registers[low(3)];
+            self.alu(Alu::Cmp, low(0), left, right, true);
+        }
+    }
+
     fn alu(&mut self, op: Alu, dst: usize, left: u32, right: u32, flags: bool) {
         use Alu::*;
         let carry_in = self.flag(C);
@@ -1013,6 +1321,10 @@ impl Cpu {
             self.write(dst, result);
         }
     }
+}
+
+fn is_exception_return(pc: u32) -> bool {
+    matches!(pc | 0x10, 0xffff_fff0 | 0xffff_fff8 | 0xffff_fffc)
 }
 
 fn add_with_carry(left: u32, right: u32, carry: bool) -> (u32, bool, bool) {

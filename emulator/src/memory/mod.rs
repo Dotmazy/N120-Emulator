@@ -68,6 +68,112 @@ pub struct Bus {
     controlled_storage: Vec<Option<usize>>,
     system_cycles: Option<Arc<AtomicU64>>,
     system: Option<system::System>,
+    timed_devices: Vec<usize>,
+    cycle_events: CycleEvents,
+    sleep_pace_deadline: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WatchpointKind {
+    Write,
+    Read,
+    Access,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchpointHit {
+    pub kind: WatchpointKind,
+    pub address: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct Watchpoint {
+    kind: WatchpointKind,
+    start: u32,
+    end: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Watchpoints {
+    points: Vec<Watchpoint>,
+    hit: Cell<Option<WatchpointHit>>,
+}
+
+impl Watchpoints {
+    pub(crate) fn set(
+        &mut self,
+        kind: WatchpointKind,
+        start: u32,
+        length: u32,
+        enabled: bool,
+    ) -> Result<(), &'static str> {
+        let end = u64::from(start) + u64::from(length);
+        if length == 0 || end > 1 << 32 {
+            return Err("invalid watchpoint range");
+        }
+        let watchpoint = Watchpoint { kind, start, end };
+        if let Some(index) = self.points.iter().position(|point| *point == watchpoint) {
+            if !enabled {
+                self.points.remove(index);
+            }
+        } else if enabled {
+            if self.points.len() == 16 {
+                return Err("debugger watchpoint limit reached");
+            }
+            self.points.push(watchpoint);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.points.clear();
+        self.hit.set(None);
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.points.is_empty()
+    }
+
+    pub(crate) fn record_hit(&self, hit: WatchpointHit) {
+        self.hit.set(Some(hit));
+    }
+
+    pub(crate) fn take_hit(&self) -> Option<WatchpointHit> {
+        self.hit.take()
+    }
+
+    #[cold]
+    pub(crate) fn match_access(
+        &self,
+        bus: &Bus,
+        start: u32,
+        width: Width,
+        count: u32,
+        load: bool,
+    ) -> Option<WatchpointHit> {
+        let (access, kind) = if load {
+            (Access::Read, WatchpointKind::Read)
+        } else {
+            (Access::Write, WatchpointKind::Write)
+        };
+        for index in 0..count {
+            let address = start.wrapping_add(index * width.bytes());
+            bus.access(address, width, access).ok()?;
+            let end = u64::from(address) + u64::from(width.bytes());
+            if let Some(point) = self.points.iter().find(|point| {
+                (point.kind == kind || point.kind == WatchpointKind::Access)
+                    && u64::from(point.start) < end
+                    && u64::from(address) < point.end
+            }) {
+                return Some(WatchpointHit {
+                    kind: point.kind,
+                    address: point.start.max(address),
+                });
+            }
+        }
+        None
+    }
 }
 
 /// A shared view of modeled core cycles, including idle advances while asleep.
@@ -80,6 +186,35 @@ impl InstructionClock {
     }
 }
 
+/// Shared earliest deadline for peripherals that wake the virtual CPU.
+#[derive(Clone)]
+pub struct CycleEvents {
+    deadline: Arc<AtomicU64>,
+    pub(crate) interrupt_check: Arc<AtomicU64>,
+}
+
+impl CycleEvents {
+    pub(crate) fn new() -> Self {
+        Self {
+            deadline: Arc::new(AtomicU64::new(u64::MAX)),
+            interrupt_check: Arc::new(AtomicU64::new(u64::MAX)),
+        }
+    }
+
+    pub fn schedule(&self, ticks: u64) {
+        self.deadline.fetch_min(ticks, Ordering::Relaxed);
+        self.interrupt_check.fetch_min(ticks, Ordering::Relaxed);
+    }
+
+    pub(crate) fn deadline(&self) -> u64 {
+        self.deadline.load(Ordering::Relaxed)
+    }
+
+    fn clear(&self) {
+        self.deadline.store(u64::MAX, Ordering::Relaxed);
+    }
+}
+
 /// Handle for board devices to pend external Cortex-M interrupt lines.
 #[derive(Clone)]
 pub struct InterruptLines(system::System);
@@ -88,8 +223,16 @@ impl InterruptLines {
     pub fn pend(&self, irq: u8) {
         self.0.pend_irq(irq);
     }
+    pub fn set_level(&self, irq: u8, high: bool) {
+        self.0.set_irq_level(irq, high);
+    }
     pub fn event(&self) {
         self.0.event();
+    }
+
+    /// Drive SysTick from the modeled core clock while keeping board time monotonic.
+    pub fn set_systick_clock(&self, board_hz: u32, core_hz: u32) {
+        self.0.set_systick_clock(board_hz, core_hz);
     }
 }
 
@@ -326,6 +469,9 @@ impl Bus {
         }
         if let (Some(clock), Some(cycles)) = (&self.system_cycles, saved.cycles) {
             clock.store(cycles, Ordering::Relaxed);
+            if !self.timed_devices.is_empty() {
+                self.cycle_events.schedule(cycles);
+            }
         }
         Ok(())
     }
@@ -341,6 +487,9 @@ impl Bus {
             controlled_storage: Vec::new(),
             system_cycles: None,
             system: None,
+            timed_devices: Vec::new(),
+            cycle_events: CycleEvents::new(),
+            sleep_pace_deadline: None,
         };
         let mut backing = HashMap::new();
         for region in &profile.memory {
@@ -477,7 +626,8 @@ impl Bus {
     /// Attach basic memory-mapped Cortex-M system registers, SysTick, and M7 DWT.
     pub fn map_cortex_system(&mut self, cpu: CpuType, vector_base: u32) -> Result<(), MemoryError> {
         let cycles = Arc::new(AtomicU64::new(0));
-        let system = system::System::new(cpu, vector_base, cycles.clone());
+        let system =
+            system::System::new(cpu, vector_base, cycles.clone(), self.cycle_events.clone());
         self.map_device(
             "Cortex-M system",
             system::BASE,
@@ -505,9 +655,18 @@ impl Bus {
     }
 
     pub(crate) fn pending_exception(&self, basepri: u8, current: u16) -> Option<(u32, u16)> {
-        self.system
-            .as_ref()
-            .and_then(|system| system.pending_exception(basepri, current))
+        let system = self.system.as_ref()?;
+        let now = system.ticks();
+        if now < self.cycle_events.interrupt_check.load(Ordering::Acquire) {
+            return None;
+        }
+        if now >= self.cycle_events.deadline() {
+            self.cycle_events.clear();
+            for &index in &self.timed_devices {
+                self.devices[index].service_cycle_events();
+            }
+        }
+        system.pending_exception_at(basepri, current, now)
     }
 
     pub(crate) fn take_reset_request(&self) -> bool {
@@ -543,10 +702,14 @@ impl Bus {
         })
     }
 
-    pub(crate) fn advance_sleep(&mut self) {
+    pub(crate) fn advance_sleep(&mut self, idle_ticks: u64) {
         if let Some(system) = &mut self.system {
-            system.advance_sleep();
+            system.advance_sleep(idle_ticks, self.sleep_pace_deadline);
         }
+    }
+
+    pub(crate) fn set_sleep_pace_deadline(&mut self, deadline: Option<u64>) {
+        self.sleep_pace_deadline = deadline;
     }
 
     pub(crate) fn take_event(&self) -> bool {
@@ -586,6 +749,23 @@ impl Bus {
 
     pub fn instruction_clock(&self) -> Option<InstructionClock> {
         self.system_cycles.clone().map(InstructionClock)
+    }
+
+    pub fn cycle_events(&self) -> CycleEvents {
+        self.cycle_events.clone()
+    }
+
+    pub fn map_timed_device(
+        &mut self,
+        name: impl Into<String>,
+        base: u32,
+        size: u32,
+        device: impl Device + 'static,
+    ) -> Result<(), MemoryError> {
+        let index = self.devices.len();
+        self.map_device(name, base, size, device)?;
+        self.timed_devices.push(index);
+        Ok(())
     }
 
     /// Map read-only executable storage whose contents are supplied by a device.
@@ -785,8 +965,12 @@ impl Bus {
 
     fn read_target(&self, target: Target, offset: u32, width: Width) -> u32 {
         match target {
-            Target::Storage(index) => self.storage[index].read_width(offset, width),
+            Target::Storage(index) => {
+                let _sample = crate::perf::scope(crate::perf::Area::Memory);
+                self.storage[index].read_width(offset, width)
+            }
             Target::Device { index, gate } if self.enabled(gate) => {
+                let _sample = crate::perf::scope(crate::perf::Area::Device);
                 self.devices[index].read_access(offset, width) & width.mask()
             }
             Target::Device { .. } => 0,
@@ -794,6 +978,24 @@ impl Bus {
     }
 
     pub fn fetch(&self, address: u32) -> Result<u16, MemoryError> {
+        let (mapping, offset) = self.fetch_mapping(address)?;
+        Ok(self.read_target(mapping.target, offset, Width::Half) as u16)
+    }
+
+    /// Reuse the executable mapping for the second Thumb halfword when it fits.
+    pub(crate) fn fetch_instruction(
+        &self,
+        address: u32,
+        needs_second: impl FnOnce(u16) -> bool,
+    ) -> Result<(u16, Option<u16>), MemoryError> {
+        let (mapping, offset) = self.fetch_mapping(address)?;
+        let first = self.read_target(mapping.target, offset, Width::Half) as u16;
+        let second = (needs_second(first) && mapping.size - offset >= 4)
+            .then(|| self.read_target(mapping.target, offset + 2, Width::Half) as u16);
+        Ok((first, second))
+    }
+
+    fn fetch_mapping(&self, address: u32) -> Result<(&Mapping, u32), MemoryError> {
         if !address.is_multiple_of(2) {
             return Err(MemoryError(format!(
                 "unaligned instruction fetch at {address:#010x}"
@@ -804,7 +1006,7 @@ impl Bus {
             && mapping.permissions & Access::Execute as u8 != 0
             && let Some(offset) = mapping.offset(address, 2)
         {
-            return Ok(self.read_target(mapping.target, offset, Width::Half) as u16);
+            return Ok((mapping, offset));
         }
         let (index, offset) = self.locate_index(address, 2)?;
         let mapping = &self.mappings[index];
@@ -815,7 +1017,7 @@ impl Bus {
             )));
         }
         self.fetch_mapping.set(Some(index));
-        Ok(self.read_target(mapping.target, offset, Width::Half) as u16)
+        Ok((mapping, offset))
     }
 
     pub fn read(&self, address: u32, width: Width) -> Result<u32, MemoryError> {
@@ -826,6 +1028,7 @@ impl Bus {
         let (target, offset) = self.access(address, width, Access::Write)?;
         match target {
             Target::Storage(index) => {
+                let _sample = crate::perf::scope(crate::perf::Area::Memory);
                 if let Some(controller) = self.storage[index].controller {
                     let device = &mut self.devices[controller];
                     device.write_storage(offset, width, value & width.mask());
@@ -838,6 +1041,7 @@ impl Bus {
                 }
             }
             Target::Device { index, gate } if self.enabled(gate) => {
+                let _sample = crate::perf::scope(crate::perf::Area::Device);
                 let device = &mut self.devices[index];
                 device.write_access(offset, width, value & width.mask());
                 if let Some(Some(storage)) = self.controlled_storage.get(index)
@@ -851,7 +1055,8 @@ impl Bus {
         Ok(())
     }
 
-    pub(crate) fn check_write(&self, address: u32, width: Width) -> Result<(), MemoryError> {
+    /// Validate the mapped access without writing or triggering a device.
+    pub fn check_write(&self, address: u32, width: Width) -> Result<(), MemoryError> {
         self.access(address, width, Access::Write).map(|_| ())
     }
 
@@ -872,6 +1077,7 @@ impl Bus {
     }
 
     pub(crate) fn reset_devices(&mut self, vector_base: u32) {
+        self.cycle_events.clear();
         for device in &mut self.devices {
             device.reset();
         }

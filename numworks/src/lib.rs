@@ -11,10 +11,15 @@ mod rtc;
 mod timer;
 mod usb;
 
-pub use board::{BootMode, Calculator, Firmware, Slot, UsbPower};
-pub use keyboard::Key;
+const BOARD_CLOCK_HZ: u32 = 64_000_000;
+
+pub use board::{BootMode, Calculator, Firmware, SessionCapture, Slot, UsbPower};
+pub use keyboard::{Key, KeyboardRevision, artwork_keys};
 pub use lcd::{
     DEFAULT_ID as DEFAULT_LCD_ID, FrameUpdate, GammaStatus, HEIGHT, IDS as LCD_IDS, LcdDiagnostics,
     WIDTH,
 };
 pub use usb::{UsbControl, UsbPacket};
+
+/// Three firmware keyboard scans at the programmed N120 scan interval.
+pub const SWITCH_DWELL: u64 = 8_100_000;

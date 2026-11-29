@@ -1,0 +1,12 @@
+[package]
+name = "n120-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+numworks = { path = "../numworks" }
+stm32-emulator = { path = "../emulator" }

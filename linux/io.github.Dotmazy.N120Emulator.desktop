@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=NumWorks N120 Emulator
+Comment=Run and debug NumWorks N120 firmware
+Exec=numworks
+Icon=io.github.Dotmazy.N120Emulator
+Terminal=false
+Categories=Education;Math;

@@ -45,6 +45,7 @@ pub(super) enum Adjust {
     Uxtb,
     Rev,
     Rev16,
+    Rbit,
     Revsh,
 }
 
@@ -131,6 +132,13 @@ pub(super) enum Instruction {
         src: usize,
         rotate: u32,
         add: Option<usize>,
+    },
+    SaturatingArithmetic {
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+        double: bool,
+        subtract: bool,
     },
     WideMove {
         dst: usize,

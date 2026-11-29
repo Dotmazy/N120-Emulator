@@ -1,17 +1,36 @@
 # STM32 emulator
 
-A Cargo workspace for a Rust STM32 interpreter and a Windows calculator emulator.
+A Cargo workspace for a Rust STM32 interpreter and a NumWorks N120 calculator emulator.
 
 - `emulator/` provides the reusable `stm32_emulator` library and the `stm32-emulator` CLI debugger. It includes the `stm32f042k6` (default) and `stm32h725vet6` profiles.
-- `numworks/` provides a portable N120 board model and a Windows desktop frontend. It uses the library to boot user-supplied calculator firmware.
+- `numworks/` provides a portable N120 board model and a desktop frontend for Windows and Linux. It uses the library to boot user-supplied calculator firmware.
+- `android/` packages the same board and CPU as an offline Android APK.
+
+## Android APK
+
+On Windows, install PowerShell 7.2+, JDK 17+, Android SDK Platform 33, Build Tools 32.0.0, Platform Tools, and Android NDK r28c. Run these commands from the workspace root to build and sideload the ARM64 APK.
+
+```powershell
+rustup target add aarch64-linux-android
+./android/build-apk.ps1 -Sdk $env:ANDROID_HOME -Jdk $env:JAVA_HOME
+adb -d install -r target/android/arm64-v8a/n120-emulator.apk
+```
+
+Pass `-Ndk` if the NDK is outside the SDK's `ndk/28.2.13676358` folder. The optional `-Abi x86_64` build uses the `x86_64-linux-android` Rust target. The APK supports Android 8.0 and later, is signed with a local development certificate, and contains no firmware.
+
+Copy your firmware images to the phone. In **Firmware**, choose **Internal flash**, then the applicable **External slot A** and **External slot B** images. Select **Load and run**. Pick the files from local storage in Android's document picker. **Open .n120 session** also accepts saves from the Windows app. The Android app saves the active session in private storage when it goes into the background and restores it at the next launch.
+
+Tap the calculator keys to interact with the firmware. Use **Run**, **Pause**, or **Reset** to control emulation and the speed button to switch between paced execution and **Unlimited**. The status line reports achieved speed from the emulated cycle clock. The CPU, Flash, peripherals, and LCD run inside the app, which requests no network permissions. For 500 ms speed samples over USB, set `adb -d shell setprop log.tag.N120Perf DEBUG` and read `adb -d logcat -s N120Perf:D`.
 
 Build both packages with `cargo build --workspace`. On Windows, open the calculator with `cargo run --release -p numworks`. Root commands without a package selector default to the emulator package.
 
-## NumWorks N120 on Windows
+## NumWorks N120 desktop
 
-Choose an **Internal Flash** binary, optionally select **External Slot A** and **External Slot B** images, then select **Load firmware** and **Run**. The debugger starts each loaded image paused at its reset handler. The internal image must fit 512 KiB and contain N120-compatible vectors. The 8 MiB external NOR window starts at `0x90000000`, with Slot B at `0x90400000`. A full 8 MiB image can be loaded as Slot A by itself.
+Create or open a project in the library. Choose an **Internal Flash** binary, optionally select **External Slot A** and **External Slot B** images, then select **Load firmware** and **Run**. Each loaded image starts paused at its reset handler. The internal image must fit 512 KiB and contain N120-compatible vectors. The 8 MiB external NOR window starts at `0x90000000`, with Slot B at `0x90400000`. A full 8 MiB image can be loaded as Slot A by itself.
 
 The **Boot mode** selector sets the BOOT0 pin sampled on load and on **Hardware Reset**. The factory addresses are internal Flash at `0x08000000` for Normal Boot and system ROM at `0x1FF00000` for BOOT0. Load a compatible STM32H725 **System ROM** image to use the factory BOOT0 address. Hardware Reset resets the core and peripherals, retains SRAM and Flash, and resumes execution if the board was running. **Restart CPU** resets only the paused core from its latched reset vectors.
+
+The **Keyboard** selector sets the N120 keypad wiring on the next **Load firmware**. **Auto** uses the internal Flash board revision marker when present and falls back to **Original**. For the LibreCalc bootloader build using PC9 and PC11 as keypad columns, select **Revised** before loading. For headless key replay, set `N120_EXERCISE_KEYBOARD=revised`.
 
 Firmware can program `BOOT_ADD0` and `BOOT_ADD1` through `FLASH_OPTKEYR`, `FLASH_BOOT_PRG`, and `FLASH_OPTCR`. The committed addresses persist in sessions and take effect when **Hardware Reset** samples the selected pin. The emulator applies the STM32 fallback addresses when a programmed address has no executable mapping in the boot range. Programming the boot-address option bytes completes immediately in the model. Other option-byte programming, option-key bus faults, and execution of the genuine STM32 ROM bootloader remain unverified or unsupported. [STM32H725 reference manual, RM0468](https://www.st.com/resource/en/reference_manual/dm00603761.pdf)
 
@@ -31,21 +50,39 @@ cargo run -p numworks -- --window-smoke
 
 The bounded headless probe reports PC, stop reason, instruction count, and actual guest LCD writes. On Windows, `--exercise` injects physical switch indices using the desktop's keyboard debounce interval and saves the firmware's LCD output before input and after each press. It also reports LCD power, backlight and sampled RGB LED output. Set `N120_EXERCISE_BOOT_INSTRUCTIONS` to give firmware more startup time before replaying input. Set `N120_EXERCISE_WATCH` to comma-separated guest addresses to include their words in the LED sample CSV. The Windows smoke command opens and closes the GUI after rendering its initial frames. Pass both firmware paths to make it verify a guest frame with the backlight on.
 
-Set `N120_EXERCISE_BOOT_LCD_WRITES` to start keyboard replay once firmware reaches a specific LCD write count. The configured boot instruction budget remains the limit. Set `N120_PROBE_TRACE_STEPS` to append a bounded instruction trace after a `--probe` run. The trace records the modeled cycle count, instruction address and first halfword, active exception, and CPU registers.
+Set `N120_EXERCISE_BOOT_LCD_WRITES` to start keyboard replay once firmware reaches a specific LCD write count. The configured boot instruction budget remains the limit. Set `N120_EXERCISE_OBSERVE_SECONDS` to change the 12-second guest idle observation after replay. Samples include the backlight fraction every 250 ms of guest time, and the final frame is saved as `99-after-idle.png`. Set `N120_PROBE_TRACE_STEPS` to append a bounded instruction trace after a `--probe` run. The trace records the modeled cycle count, instruction address and first halfword, active exception, and CPU registers.
 
 Open **Key bindings** to assign keyboard keys to calculator buttons or emulator actions. Defaults are F5 for Run/Pause, F6 for Step, F8 for Hardware Reset, and F12 for Save LCD Screenshot. Remove an existing assignment before using its key for another action. Bindings are saved under `%APPDATA%\NumWorks N120 Emulator\key-bindings.txt`. Typed letters and symbols still use the calculator’s text-entry mappings when the keyboard key has no explicit assignment.
 
 The **Appearance** section offers System, Dark, and Light themes and optional LCD smoothing when downscaled. The desktop restores both choices on launch.
 
-### Sessions
+### Timing and diagnostics
 
-**Save Session…** records the running or paused board in a single `.n120` file. **Load Session…** reconstructs the board with its saved Flash, SRAM, CPU, virtual clock, LCD, and modeled peripherals. The original firmware files are optional when restoring. A successful desktop restore releases keys held at the moment of capture. **Automatic session saving** writes `%APPDATA%\NumWorks N120 Emulator\session.n120` on window close and restores it when the app is next opened without an explicit firmware path. Saves use a flushed temporary file and atomic replacement. A failed load leaves the current board in place.
+Select a target multiplier or **Unlimited** in Emulation. The desktop shows modeled virtual time, host elapsed time, achieved speed, and board ticks per host second. **Guest CPU clock** reports the frequency selected by firmware in the RCC. The virtual time base is currently 64 MHz, with ordinary instructions modeled at one cycle and the engine able to advance through idle waits. The scheduler limits catch-up after host stalls. **Statistics overlay** also shows UI redraws, LCD update rate, and guest backlight level. **Always-On Display** shows retained LCD pixels while firmware blanks the screen and labels the override on the calculator view.
+
+To reproduce the release desktop measurement, set `N120_PACE_BENCH=1` and run `numworks --window-smoke INTERNAL.bin EXTERNAL.bin`. It records six seconds of data to stderr in windows of at least 25 ms. The CSV records wall elapsed, window duration, achieved multiplier, CPU tick time, retired instructions, PC, LCD writes, backlight fraction, USB service time, requested and actual sleep, GUI lock wait, GUI work, emulation-worker lock wait, time the emulation worker parks for GUI access, and time the GUI holds the machine lock. Set the variable to `0.5` or `unlimited` to repeat at those speeds. On Windows, `--exercise` accepts `N120_EXERCISE_SPEED`, `N120_EXERCISE_PRESS_CYCLES` and `N120_EXERCISE_RELEASE_CYCLES` for paced replay and defined switch intervals. Its backlight trace reports the key edge, guest ticks, guest milliseconds, and host milliseconds at the first observation after a change.
+
+The N120 SysTick follows the STM32H7 clock source, PLL and core prescaler programmed by firmware. The DWT cycle counter follows the same core clock and retains its count when either trace enable or its own enable is cleared. TIM1, TIM2, TIM3, TIM4, TIM6 and TIM8 also follow the AHB and APB timer prescalers, including TIMPRE and the TIM1 gate for TIM3. Timer update interrupts reach the NVIC on the virtual clock and can wake the sleeping CPU. Counter phases and pending update interrupts survive session restore. The scheduler uses a fixed 64 MHz board time base. At a paced speed, WFI and WFE advance only through board ticks due in the current batch. Unlimited mode can advance directly toward the next modeled wake event. Waking system Standby through the calculator's power switch restarts from the boot vectors and preserves the standby status, wake-pin configuration, and regulator-backed SRAM.
+
+Build with `cargo build --release -p numworks --features performance-profile` to collect host-side instruction samples in a headless probe or desktop pacing run. The sampler includes fetch, decode, execution, interrupt and wait handling, memory and peripheral dispatch, and the NumWorks LCD and timer callbacks. Device and memory times overlap execution or fetch time and should not be added to the CPU total.
+
+In two interleaved six-second Windows release runs per build on an Intel Core i5-14600K, full link-time optimization with one code generation unit moved stock firmware from about ×0.43 to ×0.45 at a ×1 target. Delta moved from about ×0.95 to ×0.95 on average, with a lower 5th-percentile speed. In separate three-run headless probes, the optimized build shortened the median stock probe and lengthened the median Delta probe. The default builds use Cargo's standard release compiler settings for both firmware images.
+
+### Projects and sessions
+
+Each project directory contains a versioned `project.json` manifest and, once saved, a separate `session.n120` with the project's mutable Flash, RAM, and hardware state. Project directories live under `%APPDATA%\NumWorks N120 Emulator\projects`. Firmware file paths are recorded as sources for reloading. The project remembers the selected LCD identity and boot mode for the next firmware load. Hardware Reset samples the selected boot mode, and resuming a session restores its saved hardware state. A saved project can resume once its source files have moved because the session includes the loaded images and their modifications. Rename and Duplicate are available in the library. Delete requires confirmation. **Save project**, **Save on exit**, and optional minute-by-minute saves write the project's own state. Periodic saves capture a consistent session, then encode and write it in the background. A manual save or clean project close waits for an earlier checkpoint to finish.
+
+To benchmark the checkpoint pause on Windows, set `N120_PROJECT_BENCH_FIRMWARE` to a directory with stock `internal.bin` and `external.bin`. Run `cargo test --release -p numworks --bin numworks benchmark_periodic_project_checkpoint -- --ignored --nocapture`.
+
+**Save Session…** exports the running or paused board to a single `.n120` file. **Load Session…** restores the selected snapshot. The library can also import a snapshot as a project, including the previous automatic session from `%APPDATA%\NumWorks N120 Emulator\session.n120`. Restoring releases captured host keys and opens fresh host resources. Saves use a flushed temporary file and atomic replacement. A failed load leaves the current board in place.
 
 Version 1 starts with the eight-byte ASCII identifier `N120SESS`, followed by three little-endian 32-bit fields for version, payload size, and IEEE CRC-32 of the payload. The payload uses fixed-width little-endian bincode and contains the board state and a nested `STM32SAV` engine snapshot. Host resources such as texture handles, file handles, and the wall-clock pacing baseline are reconstructed after loading. A reader rejects unknown versions, mismatched lengths, or invalid checksums.
 
 ### Virtual USB on Windows
 
-Install the Windows importer from the [usbip-win2 releases](https://github.com/vadimgrn/usbip-win2/releases). Boot firmware with USB support, select **Run**, and choose **Start USB/IP** in the **USB** panel. The server listens on loopback at port 3240. From PowerShell, run the importing client:
+For a local Windows connection, install the signed [usbip-win2 importer](https://github.com/vadimgrn/usbip-win2/releases), run firmware with USB device support, and choose **Connect to this PC**. The application checks the driver through the installed client. The status changes to connected when Windows reports the emulator's imported port. Use **Disconnect from this PC** to detach that port. Driver setup requires the user's normal Windows installation permissions.
+
+Use **Start server only** for external tools. It listens on loopback at port 3240 by default. Enable **Allow USB/IP clients on the network** before starting to bind all IPv4 interfaces. For manual access from the Windows importer on the same PC, run these PowerShell commands.
 
 ```powershell
 & 'C:\Program Files\USBip\usbip.exe' attach -r 127.0.0.1 -b 1-1
@@ -54,15 +91,42 @@ Install the Windows importer from the [usbip-win2 releases](https://github.com/v
 & 'C:\Program Files\USBip\usbip.exe' detach -p 1
 ```
 
-The USB panel reports when a client attaches or a transfer fails. A client asserting VBUS temporarily overrides the manual power selection. Detaching restores the selected **Disconnected** or **Charging** state. **Hardware Reset** disconnects the current client and keeps the listener available at the same address. Run the attach command again after the firmware starts. If the importer still lists the old port, detach it first. Loading firmware or a session stops the listener.
+The USB panel reports when a client attaches or a transfer fails. A client asserting VBUS temporarily overrides the manual power selection. Detaching restores the selected **Disconnected** or **Charging** state. **Hardware Reset** disconnects the client and keeps a server-only listener available. In local mode, reconnect after the previous Windows port detaches. Loading firmware or a session closes the bridge.
 
-The bridge serves firmware-provided device and configuration descriptors and forwards control, bulk, and interrupt packets. A CDC fixture verified Windows import, CDC driver startup, reattach after hardware reset, and a serial write through the rebooted guest's bulk OUT endpoint. Isochronous transfers are unsupported. NumWorks DFU and firmware-originated serial reads still need end-to-end verification. To check endpoint zero directly, run `cargo run --release -p numworks -- --usb-probe internal.bin external.bin 70000000`. For headless USB/IP use `--usbip-serve internal.bin external.bin [PORT]`. Set `N120_USBIP_TRACE=1` to log request metadata and completion status.
+The bridge serves firmware-provided device and configuration descriptors and forwards control, bulk, and interrupt packets. To check endpoint zero directly, run `cargo run --release -p numworks -- --usb-probe internal.bin external.bin 70000000`. For headless USB/IP use `--usbip-serve internal.bin external.bin [PORT]`. Set `N120_USBIP_TRACE=1` to log handshake and transfer status. Set `N120_USB_REG_TRACE=1` to record guest writes to the endpoint-zero and controller registers with virtual timestamps. The Windows importer integration test uses a local CDC fixture selected through `N120_USB_CDC_FIXTURE` and verifies emulator-initiated detach, detach through the Windows client, reconnect, and restoration of the charging state. Isochronous transfers and the end-to-end calculator application installation workflow remain open.
+
+To verify Delta's Raspberry Pi app, set `N120_USB_PI_FIXTURE` to the directory containing the matching `internal.bin` and `external.bin` images. Run `cargo test --release -p numworks --bin numworks raspberry_pi_app_presents_a_bulk_usb_frame -- --ignored --nocapture`. The test opens the app with calculator key presses and uses the production USB/IP bridge on loopback. It checks configuration descriptors, repeated 280-byte settings replies, recovery after a rejected control request, and a full RGB565 frame before and after reconnect at ×1 and Unlimited. It uses a local protocol client. Testing against the Raspberry Pi daemon requires a separate host.
+
+External application installation still needs an N120 end-to-end test. NumWorks documents `nwlink` and its online uploader for `.nwa` files. A supported workflow needs to identify the firmware and its application storage, complete the transfer, and verify that the app appears and runs from Home. [NumWorks external applications guide](https://github.com/numworks/epsilon/blob/master/epsilon/external_apps/README.md)
+
+### GDB remote debugging
+
+The **GDB remote debugging** panel starts a local TCP server on a configurable port. It is off by default. You can also start the headless server with `numworks --gdb-serve INTERNAL.bin EXTERNAL.bin 127.0.0.1:3333`. Use `-` in place of the external image for an internal-only fixture. An explicitly supplied nonloopback address exposes the debugger to that network.
+
+```text
+arm-none-eabi-gdb firmware.elf
+(gdb) target remote 127.0.0.1:3333
+(gdb) info registers
+(gdb) stepi
+(gdb) hbreak *0x0800000c
+(gdb) watch -location *(unsigned int *)0x24000000
+(gdb) continue
+(gdb) detach
+```
+
+The debugger advertises the ARM M-profile register layout and Thumb state. Register and memory access is serialized with CPU execution. Flash writes obey the modeled controller's lock and programming rules. Breakpoints work without patching the guest image. The `watch`, `rwatch`, and `awatch` commands monitor guest instruction data transfers. The emulator stops before the transfer so GDB can single-step it. Instruction fetches, debugger memory commands, and implicit exception stack accesses bypass watchpoints.
+
+### Windows application updates
+
+Updates default to **Disabled**, which makes no startup request. In **Application updates**, set a GitHub `owner/repository` and the SHA-256 fingerprint of the release signing certificate from a trusted source. **Prompt** offers a compatible release for approval, and **Automatic** stages a compatible release before a project opens. Startup check failures leave the library available without a notification. **Check for updates** gives feedback on demand.
+
+Publish stable SemVer GitHub releases with the matching signed executable `numworks-windows-x64.exe` or `numworks-windows-arm64.exe`. The executable's signed Windows version resource must identify the product as `NumWorks N120 Emulator` and match the release's major, minor, and patch version. The updater verifies the architecture, Authenticode trust, and configured signer pin before staging. A writable installation directory is required for the replacement and rollback copy. A signed release and signing fingerprint are required to validate a production installation.
 
 ### Reference and current coverage
 
 The C++ reference uses Qt for presentation and input and a Renode backend for CPU execution, with a C# board model and a snapshot bridge. The Rust application uses an in-process `numworks::Calculator` for firmware loading, LCD snapshots, GPIO matrix/EXTI, keyboard ADC, OCTOSPI and NOR, and register-level startup peripherals. The Windows frontend takes that API as its boundary. The board library has no dependencies on the GUI or Windows. The calculator body uses the original `assets/calculator.png` from the C++ project, copied byte-for-byte. The LCD destination and key layout use the reference artwork coordinates.
 
-The current model includes RGB565 LCD addressing and readback, panel identity, basic sleep/display state and tearing-effect output, timer counters, an adjustable battery ADC sample, GPIO backlight and exam LED PWM, executable NOR and selected write/erase commands, and Cortex-M exception and floating-point support used during bring-up. USB power drives the VBUS and charger status pins. Timer interrupts and general timer routing, advanced LCD gamma and orientation handling, internal Flash programming, accurate clock-tree timing, DMA, cache/MPU behavior, and GDB integration remain outside the implemented scope. Android can reuse the board API in a future frontend.
+The current model includes RGB565 LCD addressing and readback, panel identity, basic sleep/display state and tearing-effect output, timer counters and update interrupts, an adjustable battery ADC sample, GPIO backlight and exam LED PWM, executable NOR and selected write/erase commands, and Cortex-M exception and floating-point support used during bring-up. USB power drives the VBUS and charger status pins. Timer capture/compare interrupts, advanced LCD gamma and orientation handling, oscillator startup timing, DMA, and cache/MPU behavior remain limited.
 
 The reconstructed N0120 `internal.bin` and combined `external.bin` were exercised through the home screen and into French exam mode. The replay verified firmware-driven LCD pixels and backlight, visible navigation after matrix presses, and red-only LED pulses separated by dark intervals.
 
@@ -194,3 +258,133 @@ To add an application-specific peripheral, implement `peripherals::Device` and a
 `profiles` defines memory maps and loads configuration. `memory` validates mappings, enforces permissions, and dispatches memory-mapped accesses. `peripherals` defines the device interface and models. `cpu/decode` maps instruction encodings to typed operations, with execution in `cpu`. `engine` owns execution state, reset, and pacing. The debugger drives the engine in bounded batches so it can process commands during execution.
 
 Run `cargo test --workspace` to check boot, instruction execution, memory permissions, and peripheral behavior.
+
+
+## NumWorks N120 on Linux
+
+The Linux desktop uses the shared OpenGL frontend on Wayland and X11. It supports the
+same firmware, project library, calculator input, speed controls, diagnostics, save states,
+PNG screenshots, GDB server, and USB/IP server as the Windows desktop.
+
+### Build, launch, and install
+
+Install current stable Rust and your distribution's C toolchain. On Ubuntu 24.04 or a
+compatible distribution, install the build and graphics runtime packages below.
+File dialogs use the desktop's native XDG FileChooser portal on Wayland and X11.
+On a desktop that provides the portal, the emulator needs no additional file picker
+packages. Mesa provides OpenGL where a hardware driver is unavailable.
+
+```sh
+sudo apt-get install build-essential pkg-config libwayland-dev libx11-dev \
+    libxkbcommon-dev libegl-dev libgl-dev libgl1-mesa-dri curl openssl
+bash linux/build.sh
+```
+
+The script builds the optimized GNU/Linux executable for the machine's architecture.
+It writes a raw executable and a matching tarball under `target/dist/` (or
+`$CARGO_TARGET_DIR/dist/`). The tarball contains `bin/numworks` and the desktop
+entry and icon under `share/`. Run the raw executable directly or extract the
+archive into your user prefix, for example `~/.local`. For the launcher to find
+`numworks`, its `bin` directory must be on your desktop session's `PATH`.
+The standard package targets glibc systems. The CI artifacts are built on Ubuntu
+24.04. AppImage packaging is currently unavailable.
+
+```sh
+cargo run --locked --release -p numworks
+cargo run --locked --release -p numworks -- --window-smoke
+```
+
+Use the project library to select firmware. The release includes no firmware. The
+`--probe`, `--exercise`, `--usbip-serve`, `--gdb-serve`, and `--window-smoke`
+commands are also available on Linux. See the firmware and diagnostic examples above.
+
+### Application files and portability
+
+- Configuration (appearance, key bindings and update settings) is in
+  `${XDG_CONFIG_HOME:-$HOME/.config}/n120-emulator/`.
+- Projects, an optional `stm32h725-system-rom.bin`, and legacy session data are in
+  `${XDG_DATA_HOME:-$HOME/.local/share}/n120-emulator/`. XDG overrides must be absolute.
+- Copy a project directory with its `project.json` and `session.n120` to the new
+  machine's projects directory, or carry a single `.n120` file and import it in the
+  library. Sessions include the emulated Flash, RAM, and guest state. A saved project
+  can resume from its session even if firmware source paths refer to a different
+  machine. Reselect firmware files before doing a fresh firmware load if their paths
+  have changed.
+
+### Virtual USB
+
+**Start server only** uses the existing USB/IP bridge, with loopback and port 3240 as
+the defaults. It requires no Linux VHCI driver on the machine that exports the
+calculator. On a Linux machine importing a device, install the distribution's
+`usbip` client and load `vhci_hcd`. For local attachment, also install `pkexec`
+and have a running desktop polkit authentication agent. On Ubuntu the matching client
+is normally provided by `linux-tools-common` and `linux-tools-$(uname -r)`.
+Ubuntu images with a minimal kernel module set may also need
+`linux-modules-extra-$(uname -r)`.
+
+```sh
+sudo modprobe vhci_hcd
+```
+
+Start firmware that exposes USB and select **Connect to this PC**. Authorize the
+loopback import through the system prompt when asked. The application runs as your
+normal user. It starts a private loopback server on an available port, reports when
+the Linux client accepts the import, and closes the session socket when disconnected.
+The Linux VHCI driver's socket teardown removes the imported device. Use `lsusb`
+to check enumeration and `sudo usbip port` to inspect an active port. A manual
+client can attach to server-only mode with the following commands.
+
+```sh
+sudo usbip attach -r 127.0.0.1 -b 1-1
+sudo usbip port
+# Use the actual VHCI port reported by usbip port.
+sudo usbip detach -p PORT
+```
+
+For an external client, use the exporter's address after enabling network access in
+the USB panel. See the USB section above for firmware and bridge tracing.
+
+To test the Linux local importer with real hardware integration, set
+`N120_USB_CDC_FIXTURE` to a directory containing the CDC firmware's
+`internal.bin` and `persistent.bin`. Run the ignored test in a session that can
+authorize the USB/IP imports through polkit.
+
+```sh
+cargo test --locked --release -p numworks --bin numworks \
+    linux_importer_attaches_and_reconnects -- --ignored --nocapture
+```
+
+### Signed Linux updates
+
+The desktop supports **Disabled**, **Prompt**, and **Automatic** with the same
+startup behavior as Windows. Linux updates replace a user-writable ELF executable
+and restart it. Executables installed in a system-owned directory are updated by its
+administrator or package manager. The updater never requests elevation.
+
+Configure the GitHub `owner/repository`, absolute path to a trusted PEM release
+public key, and the key's SHA-256 fingerprint. Obtain both from a trusted channel.
+To get the fingerprint from the public key:
+
+```sh
+openssl pkey -pubin -in release-public.pem -outform DER | openssl dgst -sha256
+```
+
+Publish stable SemVer releases (for example, tag `v1.2.3`) with the raw executable
+named `numworks-linux-x86_64` or `numworks-linux-aarch64`, plus a matching
+`.sig` asset. Build with the same Cargo package version. On the signing machine,
+use an RSA or ECDSA release key to sign this manifest. The asset name and version
+are case-sensitive. The manifest uses LF and includes the final newline.
+
+```sh
+asset=numworks-linux-x86_64
+version=1.2.3
+digest=$(sha256sum "$asset")
+printf 'NumWorks N120 Emulator update v1\n%s\n%s\n%s\n' \
+    "$asset" "$version" "${digest%% *}" > release-manifest
+openssl dgst -sha256 -sign release-private.pem -out "$asset.sig" release-manifest
+```
+
+The updater reconstructs the manifest locally and verifies the signature against the
+pinned key before replacement. It keeps the previous executable until the restarted
+app renders successfully. CI artifacts are build outputs. Sign the executable on the
+release signing machine before publishing it as an update.

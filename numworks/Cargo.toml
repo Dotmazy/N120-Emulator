@@ -3,22 +3,21 @@ name = "numworks"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+performance-profile = ["stm32-emulator/performance-profile"]
+
 [dependencies]
 stm32-emulator = { path = "../emulator" }
 serde = { version = "1", features = ["derive"] }
 
-[target.'cfg(windows)'.dependencies]
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
 serde_json = "1"
+semver = "1"
 eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs"] }
 
-[profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
-debug = false
-incremental = false
-overflow-checks = false
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.37", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_Controls_Dialogs", "Win32_Storage_FileSystem", "Win32_System_Threading"] }

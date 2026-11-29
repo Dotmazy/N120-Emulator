@@ -2,10 +2,12 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use stm32_emulator::{
-    memory::InstructionClock,
+    memory::{CycleEvents, InstructionClock, InterruptLines},
     peripherals::Device,
     snapshot::{self, SnapshotError},
 };
+
+use crate::BOARD_CLOCK_HZ;
 
 const CR1: usize = 0;
 const SR: usize = 0x10 / 4;
@@ -15,13 +17,31 @@ const PSC: usize = 0x28 / 4;
 const ARR: usize = 0x2c / 4;
 const CR2: usize = 1;
 const SMCR: usize = 2;
+const DIER: usize = 3;
+const UPDATE_FLAG: u32 = 1;
+const CLOCKED_STATE: &[u8] = b"TIM2";
 
 #[derive(Clone)]
 pub struct Timer {
     clock: InstructionClock,
     registers: Arc<Mutex<Registers>>,
     wide: bool,
+    apb2: bool,
     gate_master: Option<Arc<Mutex<Registers>>>,
+    interrupt: TimerInterrupt,
+}
+
+#[derive(Clone)]
+pub struct TimerInterrupt {
+    events: CycleEvents,
+    lines: InterruptLines,
+    irq: u8,
+}
+
+impl TimerInterrupt {
+    pub fn new(events: CycleEvents, lines: InterruptLines, irq: u8) -> Self {
+        Self { events, lines, irq }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -32,15 +52,60 @@ struct Registers {
     prescaler: u32,
     period: u32,
     high_ticks: [u64; 4],
+    #[serde(skip)]
+    input_clock: InputClock,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct InputClock {
+    hz: u32,
+    remainder: u32,
+    denominator: u32,
+}
+
+impl Default for InputClock {
+    fn default() -> Self {
+        Self {
+            hz: BOARD_CLOCK_HZ,
+            remainder: 0,
+            denominator: BOARD_CLOCK_HZ,
+        }
+    }
+}
+
+impl InputClock {
+    fn fraction(self, source_hz: u32) -> u64 {
+        u64::from(self.remainder) * u64::from(source_hz) / u64::from(self.denominator)
+    }
+
+    fn advance(&mut self, elapsed: u64, source_hz: u32) -> u64 {
+        if self.hz == source_hz && self.remainder == 0 {
+            return elapsed;
+        }
+        let fraction = self.fraction(source_hz);
+        let sum = u128::from(elapsed) * u128::from(self.hz) + u128::from(fraction);
+        let denominator = u128::from(source_hz);
+        self.remainder = (sum % denominator) as u32;
+        self.denominator = source_hz;
+        u64::try_from(sum / denominator).unwrap_or(u64::MAX)
+    }
+
+    fn source_ticks_for(self, ticks: u64, source_hz: u32) -> u64 {
+        let scaled = (u128::from(ticks) * u128::from(source_hz))
+            .saturating_sub(u128::from(self.fraction(source_hz)));
+        u64::try_from(scaled.div_ceil(u128::from(self.hz))).unwrap_or(u64::MAX)
+    }
 }
 
 impl Timer {
-    pub fn new(clock: InstructionClock, wide: bool) -> Self {
+    pub fn new(clock: InstructionClock, wide: bool, apb2: bool, interrupt: TimerInterrupt) -> Self {
         Self {
             clock,
             wide,
+            apb2,
             registers: Arc::new(Mutex::new(Registers::new(wide))),
             gate_master: None,
+            interrupt,
         }
     }
 
@@ -49,29 +114,51 @@ impl Timer {
         self
     }
 
-    fn source(&self, regs: &Registers) -> (u64, Option<bool>) {
+    fn source(&self, regs: &Registers) -> (u64, u32, Option<bool>) {
         let now = self.clock.ticks();
         if regs.values[SMCR] & 0x77 == 5
             && let Some(master) = &self.gate_master
         {
             let mut master = master.lock().unwrap();
-            master.advance(now);
+            master.advance(now, BOARD_CLOCK_HZ);
             let output = ((master.values[CR2] >> 4) & 7) as usize;
             if output >= 4 {
                 let output = output - 4;
                 return (
                     master.high_ticks[output],
+                    master.input_clock.hz,
                     Some(master.values[CR1] & 1 != 0 && master.output_high(output)),
                 );
             }
         }
-        (now, None)
+        (now, BOARD_CLOCK_HZ, None)
+    }
+
+    pub fn set_bus_clocks(timers: &[Self], frequencies: [u32; 2]) {
+        if frequencies.contains(&0)
+            || timers.iter().all(|timer| {
+                timer.registers.lock().unwrap().input_clock.hz
+                    == frequencies[usize::from(timer.apb2)]
+            })
+        {
+            return;
+        }
+        // Bring the gate master and its consumers to the switch using the old rates.
+        for timer in timers {
+            let mut regs = timer.registers.lock().unwrap();
+            let (now, source_hz, _) = timer.source(&regs);
+            regs.advance(now, source_hz);
+        }
+        for timer in timers {
+            timer.registers.lock().unwrap().input_clock.hz = frequencies[usize::from(timer.apb2)];
+            timer.interrupt.events.schedule(timer.clock.ticks());
+        }
     }
 
     pub fn duty(&self, channel: usize, advanced: bool) -> f32 {
         let mut regs = self.registers.lock().unwrap();
-        let (now, gate) = self.source(&regs);
-        regs.advance(now);
+        let (now, source_hz, gate) = self.source(&regs);
+        regs.advance(now, source_hz);
         let enable = regs.values[0x20 / 4] >> (channel * 4);
         if enable & 1 == 0 || (advanced && regs.values[0x44 / 4] & 0x8000 == 0) {
             return 0.0;
@@ -82,7 +169,8 @@ impl Timer {
             mode @ (6 | 7) if regs.values[CR1] & 1 != 0 => {
                 let period = u64::from(regs.period) + 1;
                 let compare = regs.compare(channel).min(period);
-                let fast = (u64::from(regs.prescaler) + 1) * period < 64_000_000 / 30;
+                let fast =
+                    (u64::from(regs.prescaler) + 1) * period < u64::from(regs.input_clock.hz) / 30;
                 if fast && gate != Some(false) {
                     let ratio = compare as f32 / period as f32;
                     if mode == 6 { ratio } else { 1.0 - ratio }
@@ -108,6 +196,7 @@ impl Registers {
             prescaler: 0,
             period: max,
             high_ticks: [0; 4],
+            input_clock: InputClock::default(),
         }
     }
 
@@ -129,21 +218,74 @@ impl Registers {
         }
     }
 
-    fn advance(&mut self, now: u64) {
+    fn ticks_to_update(&self) -> u64 {
+        let count = self.values[CNT].min(self.period);
+        let remaining = if self.values[CR1] & 16 == 0 {
+            self.period - count
+        } else {
+            count
+        };
+        ((u64::from(remaining) + 1) * (u64::from(self.prescaler) + 1)).saturating_sub(self.phase)
+    }
+
+    fn ticks_to_gate_high(&self, high_ticks: u64) -> Option<u64> {
+        if self.values[CR1] & 1 == 0 || self.values[CR1] & 16 != 0 {
+            return None;
+        }
+        let channel = (((self.values[CR2] >> 4) & 7) as usize).checked_sub(4)?;
+        let period = u64::from(self.period) + 1;
+        let compare = self.compare(channel).min(period);
+        let next_update = (self.values[PSC] != self.prescaler
+            || self.values[ARR] != self.period
+            || self.values[CR1] & (1 << 3) != 0)
+            .then(|| self.ticks_to_update());
+        let (start, end) = match self.mode(channel) {
+            5 => (0, period),
+            6 => (0, compare),
+            7 => (compare, period),
+            _ => return None,
+        };
+        let width = end - start;
+        if width == 0 {
+            return next_update;
+        }
+        let divider = u64::from(self.prescaler) + 1;
+        let needed = high_ticks.div_ceil(divider);
+        let count = u64::from(self.values[CNT]).min(period - 1);
+        let first = start.max(count);
+        let remaining = end.saturating_sub(first);
+        let increments = if needed <= remaining {
+            first - count + needed
+        } else {
+            let after_wrap = needed - remaining - 1;
+            (period - count + start)
+                .saturating_add((after_wrap / width).saturating_mul(period))
+                .saturating_add(after_wrap % width + 1)
+        };
+        let ticks = increments
+            .saturating_mul(divider)
+            .saturating_sub(self.phase);
+        Some(ticks.min(next_update.unwrap_or(u64::MAX)))
+    }
+
+    fn advance(&mut self, now: u64, source_hz: u32) {
         let elapsed = now.saturating_sub(self.at);
         self.at = now;
         if self.values[CR1] & 1 == 0 {
             return;
         }
         let divider = u64::from(self.prescaler) + 1;
-        let total = elapsed + self.phase;
+        let total = self
+            .input_clock
+            .advance(elapsed, source_hz)
+            .saturating_add(self.phase);
         let increments = total / divider;
         self.phase = total % divider;
         let period = u64::from(self.period) + 1;
         let down = self.values[CR1] & (1 << 4) != 0;
         let count = u64::from(self.values[CNT]).min(period - 1);
         let count = if down { period - 1 - count } else { count };
-        let next = count + increments;
+        let next = count.saturating_add(increments);
         if !down && self.values[CR2] >> 4 & 7 >= 4 {
             let output = ((self.values[CR2] >> 4) & 7) as usize - 4;
             let compare = self.compare(output).min(period);
@@ -178,12 +320,60 @@ impl Registers {
 }
 
 impl Device for Timer {
+    fn service_cycle_events(&self) {
+        let mut regs = self.registers.lock().unwrap();
+        let enabled = regs.values[DIER] & UPDATE_FLAG != 0;
+        let timing = (enabled && regs.values[CR1] & 1 != 0).then(|| {
+            let (now, source_hz, gated) = self.source(&regs);
+            regs.advance(now, source_hz);
+            (source_hz, gated)
+        });
+        let asserted = enabled && (regs.values[SR] & UPDATE_FLAG != 0);
+        self.interrupt.lines.set_level(self.interrupt.irq, asserted);
+        let Some((source_hz, gated)) = timing else {
+            return;
+        };
+        if asserted || regs.values[CR1] & 3 != 1 {
+            return;
+        }
+        let source_ticks = regs
+            .input_clock
+            .source_ticks_for(regs.ticks_to_update(), source_hz);
+        let deadline = if gated.is_some() {
+            self.gate_master.as_ref().and_then(|master| {
+                let master = master.lock().unwrap();
+                master
+                    .ticks_to_gate_high(source_ticks)
+                    .map(|ticks| master.input_clock.source_ticks_for(ticks, BOARD_CLOCK_HZ))
+            })
+        } else {
+            Some(source_ticks)
+        };
+        if let Some(ticks) = deadline {
+            self.interrupt
+                .events
+                .schedule(self.clock.ticks().saturating_add(ticks.max(1)));
+        }
+    }
+
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::encode(&*self.registers.lock().unwrap())
+        let regs = self.registers.lock().unwrap();
+        let mut bytes = CLOCKED_STATE.to_vec();
+        bytes.extend(snapshot::encode(&(&*regs, regs.input_clock))?);
+        Ok(bytes)
     }
 
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
-        let state: Registers = snapshot::decode(bytes)?;
+        let state: Registers = if let Some(payload) = bytes.strip_prefix(CLOCKED_STATE) {
+            let (mut regs, clock): (Registers, InputClock) = snapshot::decode(payload)?;
+            if clock.hz == 0 || clock.denominator == 0 || clock.remainder >= clock.denominator {
+                return Err(SnapshotError("invalid timer clock".into()));
+            }
+            regs.input_clock = clock;
+            regs
+        } else {
+            snapshot::decode(bytes)?
+        };
         if state.prescaler > 0xffff {
             return Err(SnapshotError("invalid timer prescaler".into()));
         }
@@ -192,9 +382,10 @@ impl Device for Timer {
     }
 
     fn read(&self, offset: u32) -> u32 {
+        let _sample = stm32_emulator::perf::scope(stm32_emulator::perf::Area::Timer);
         let mut regs = self.registers.lock().unwrap();
-        let (now, _) = self.source(&regs);
-        regs.advance(now);
+        let (now, source_hz, _) = self.source(&regs);
+        regs.advance(now, source_hz);
         if offset == 0x14 {
             return 0;
         }
@@ -202,9 +393,10 @@ impl Device for Timer {
     }
 
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
+        let _sample = stm32_emulator::perf::scope(stm32_emulator::perf::Area::Timer);
         let mut regs = self.registers.lock().unwrap();
-        let (now, _) = self.source(&regs);
-        regs.advance(now);
+        let (now, source_hz, _) = self.source(&regs);
+        regs.advance(now, source_hz);
         let index = offset as usize / 4;
         let Some(register) = regs.values.get_mut(index) else {
             return;
@@ -239,6 +431,7 @@ impl Device for Timer {
             }
             _ => *register = merged,
         }
+        self.interrupt.events.schedule(self.clock.ticks());
     }
 
     fn reset(&mut self) {

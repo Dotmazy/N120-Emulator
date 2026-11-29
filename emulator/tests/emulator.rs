@@ -1,11 +1,299 @@
 use stm32_emulator::{
     engine::{Engine, State, StopReason},
-    memory::{Bus, Width},
+    memory::{Bus, WatchpointHit, WatchpointKind, Width},
     peripherals::Device,
     profile::Profile,
 };
 
 const FLASH: u32 = 0x0800_0000;
+
+#[test]
+fn thumb2_reversals_accept_high_registers_and_preserve_flags() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0x2801, // CMP r0, #1
+            0xfa98, 0xf488, // REV.W r4, r8 (used by LibreCalc)
+            0xfa98, 0xf998, // REV16.W r9, r8
+            0xfa98, 0xfaa8, // RBIT r10, r8
+            0xfa98, 0xfbb8, // REVSH.W r11, r8
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(8, 0x1234_80a5).unwrap();
+    engine.step().unwrap();
+    let xpsr = engine.cpu().xpsr();
+    for (index, (dst, expected)) in [
+        (4, 0xa580_3412),
+        (9, 0x3412_a580),
+        (10, 0xa501_2c48),
+        (11, 0xffff_a580),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[dst], expected);
+        assert_eq!(engine.cpu().pc(), FLASH + 10 + (index as u32 + 1) * 4);
+        assert_eq!(engine.cpu().xpsr(), xpsr);
+    }
+    assert_eq!(engine.cpu().registers()[8], 0x1234_80a5);
+}
+
+#[test]
+fn thumb2_saturating_arithmetic_clamps_both_stages_and_sets_sticky_q() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xfa80, 0xf486, // QADD r4, r6, r0 (used by LibreCalc)
+            0xfa81, 0xf595, // QDADD r5, r5, r1
+            0xfa82, 0xf7a3, // QSUB r7, r3, r2
+            0xfa82, 0xf8b1, // QDSUB r8, r1, r2
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    for (register, value) in [
+        (0, 7),
+        (1, 0x4000_0000),
+        (2, 3),
+        (3, 0x8000_0000),
+        (5, u32::MAX),
+        (6, 5),
+        (25, 0xa100_0000),
+    ] {
+        engine.set_debug_register(register, value).unwrap();
+    }
+    for (dst, result, psr) in [
+        (4, 12, 0xa100_0000),
+        (5, 0x7fff_fffe, 0xa900_0000),
+        (7, 0x8000_0000, 0xa900_0000),
+        (8, 0x3fff_fffa, 0xa900_0000),
+    ] {
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[dst], result);
+        assert_eq!(engine.cpu().xpsr(), psr);
+    }
+}
+
+#[test]
+fn debugger_watchpoints_stop_before_overlapping_guest_accesses() {
+    let ram = 0x2400_0000;
+    let image = image(FLASH, 0x2405_0000, &[0x6008, 0x680a, 0xbe03]); // STR, LDR, BKPT.
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &image, None, None).unwrap();
+    engine.set_debug_register(0, 0x1234_5678).unwrap();
+    engine.set_debug_register(1, ram).unwrap();
+    engine
+        .set_debug_watchpoint(WatchpointKind::Write, ram + 1, 2, true)
+        .unwrap();
+    engine
+        .set_debug_watchpoint(WatchpointKind::Read, ram + 3, 1, true)
+        .unwrap();
+    engine.bus_mut().write(ram, Width::Word, 0).unwrap();
+    assert_eq!(engine.bus().read(ram, Width::Word).unwrap(), 0);
+
+    engine.set_speed(0);
+    engine.run(None).unwrap();
+    assert_eq!(engine.tick(), None);
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::DebugWatchpoint(WatchpointHit { kind: WatchpointKind::Write, address }))
+            if *address == ram + 1
+    ));
+    assert_eq!(engine.cpu().pc(), FLASH + 8);
+    assert_eq!(engine.executed(), 0);
+    assert_eq!(engine.bus().read(ram, Width::Word).unwrap(), 0);
+
+    engine
+        .set_debug_watchpoint(WatchpointKind::Write, ram + 1, 2, false)
+        .unwrap();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().pc(), FLASH + 10);
+    assert_eq!(engine.executed(), 1);
+    assert_eq!(engine.bus().read(ram, Width::Word).unwrap(), 0x1234_5678);
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::DebugWatchpoint(WatchpointHit { kind: WatchpointKind::Read, address }))
+            if *address == ram + 3
+    ));
+    assert_eq!(engine.cpu().registers()[2], 0);
+    assert_eq!(engine.cpu().pc(), FLASH + 10);
+    assert_eq!(engine.executed(), 1);
+    engine.clear_debug_points();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().registers()[2], 0x1234_5678);
+    assert_eq!(engine.cpu().pc(), FLASH + 12);
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(3))
+    ));
+}
+
+#[test]
+fn stack_relative_word_transfers_use_the_selected_stack_and_respect_watchpoints() {
+    let psp = 0x2400_0100;
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xf382, 0x8809, // MSR PSP, r2
+            0xf383, 0x8814, // MSR CONTROL, r3
+            0x429b, 0xbf18, // CMP r3, r3; IT NE
+            0x9000, 0x9001, // STRNE r0, [sp]; STR r0, [sp, #4]
+            0x9901, 0x9902, // LDR r1, [sp, #4]; LDR r1, [sp, #8]
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(0, 0x1234_5678).unwrap();
+    engine.set_debug_register(2, psp).unwrap();
+    engine.set_debug_register(3, 2).unwrap();
+    for _ in 0..6 {
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.bus().read(psp, Width::Word).unwrap(), 0);
+    assert_eq!(
+        engine.bus().read(psp + 4, Width::Word).unwrap(),
+        0x1234_5678
+    );
+    assert_eq!(engine.executed(), 6);
+
+    let pc = engine.cpu().pc();
+    engine
+        .set_debug_watchpoint(WatchpointKind::Read, psp + 4, 4, true)
+        .unwrap();
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::DebugWatchpoint(WatchpointHit { kind: WatchpointKind::Read, address }))
+            if *address == psp + 4
+    ));
+    assert_eq!(engine.cpu().pc(), pc);
+    assert_eq!(engine.cpu().registers()[1], 0);
+    assert_eq!(engine.executed(), 6);
+    engine.clear_debug_points();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().registers()[1], 0x1234_5678);
+    assert_eq!(engine.cpu().pc(), pc + 2);
+
+    engine.set_debug_register(13, 0xffff_0000).unwrap();
+    let registers = engine.cpu().registers();
+    engine.step().unwrap();
+    assert!(matches!(engine.state(), State::Faulted(_)));
+    assert_eq!(engine.cpu().registers(), registers);
+    assert_eq!(engine.executed(), 7);
+}
+
+#[test]
+fn thumb_arithmetic_preserves_carry_overflow_and_it_flags() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0x3001, // ADDS r0, #1
+            0x4281, // CMP r1, r0
+            0x3101, // ADDS r1, #1
+            0x1e4a, // SUBS r2, r1, #1
+            0x184b, // ADDS r3, r1, r1
+            0x1a42, // SUBS r2, r0, r1
+            0xbf48, 0x3201, // IT MI; ADDMI r2, #1
+            0xbf58, 0x4280, // IT PL; skipped CMPPL r0, r0
+            0xbf48, 0x4280, // IT MI; CMPMI r0, r0
+            0x3a01, // SUBS r2, #1
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(0, u32::MAX).unwrap();
+    engine.set_debug_register(1, i32::MAX as u32).unwrap();
+
+    for (register, result, nzcv) in [
+        (0, 0, 0b0110),
+        (1, 0x7fff_ffff, 0b0010),
+        (1, 0x8000_0000, 0b1001),
+        (2, 0x7fff_ffff, 0b0011),
+        (3, 0, 0b0111),
+        (2, 0x8000_0000, 0b1001),
+        (2, 0x8000_0000, 0b1001),
+        (2, 0x8000_0001, 0b1001),
+        (0, 0, 0b1001),
+        (0, 0, 0b1001),
+        (0, 0, 0b1001),
+        (0, 0, 0b0110),
+        (2, 0x8000_0000, 0b1010),
+    ] {
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[register], result);
+        assert_eq!(engine.cpu().xpsr() >> 28, nzcv);
+    }
+}
+
+#[test]
+fn handler_fast_paths_preserve_conditional_flow_and_exception_return() {
+    let profile = Profile::stm32h725vet6();
+    let mut firmware = vec![0; 0xa0];
+    for (offset, word) in [(0, 0x2405_0000u32), (4, FLASH + 0x81), (44, FLASH + 0x91)] {
+        firmware[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    firmware[0x80..0x84].copy_from_slice(&[0, 0xdf, 3, 0xbe]); // SVC; BKPT #3
+    // NOP; ADDS r4,#1; BEQ; BNE; skipped ADDS r4,#2; MOV pc,lr.
+    firmware[0x90..0x9c]
+        .copy_from_slice(&[0, 0xbf, 1, 0x34, 0, 0xd0, 0, 0xd1, 2, 0x34, 0xf7, 0x46]);
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    engine
+        .bus_mut()
+        .map_cortex_system(profile.cpu, FLASH)
+        .unwrap();
+
+    engine.step().unwrap();
+    engine.step().unwrap();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 11);
+    assert_eq!(engine.cpu().pc(), FLASH + 0x94);
+    assert_eq!(engine.cpu().registers()[4], 1);
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().pc(), FLASH + 0x96);
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().pc(), FLASH + 0x9a);
+    assert_eq!(engine.cpu().registers()[4], 1);
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 0);
+    assert_eq!(engine.cpu().pc(), FLASH + 0x82);
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(3))
+    ));
+}
+
+#[test]
+fn watchpoint_on_second_word_leaves_multiple_store_unexecuted() {
+    let ram = 0x2400_0000;
+    let image = image(FLASH, 0x2405_0000, &[0xc105]); // STMIA r1!, {r0,r2}.
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &image, None, None).unwrap();
+    engine.set_debug_register(0, 10).unwrap();
+    engine.set_debug_register(1, ram).unwrap();
+    engine.set_debug_register(2, 20).unwrap();
+    engine
+        .set_debug_watchpoint(WatchpointKind::Access, ram + 4, 4, true)
+        .unwrap();
+    engine.step().unwrap();
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::DebugWatchpoint(WatchpointHit { kind: WatchpointKind::Access, address }))
+            if *address == ram + 4
+    ));
+    assert_eq!(engine.cpu().pc(), FLASH + 8);
+    assert_eq!(engine.cpu().registers()[1], ram);
+    assert_eq!(engine.bus().read(ram, Width::Word).unwrap(), 0);
+    assert_eq!(engine.bus().read(ram + 4, Width::Word).unwrap(), 0);
+    engine.clear_debug_points();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().registers()[1], ram + 8);
+    assert_eq!(engine.bus().read(ram, Width::Word).unwrap(), 10);
+    assert_eq!(engine.bus().read(ram + 4, Width::Word).unwrap(), 20);
+}
 
 #[test]
 fn instruction_decode_cache_checks_both_thumb2_halfwords_after_ram_changes() {
@@ -21,6 +309,56 @@ fn instruction_decode_cache_checks_both_thumb2_halfwords_after_ram_changes() {
     engine.reset().unwrap();
     engine.step().unwrap();
     assert_eq!(engine.cpu().registers()[0], 0x167);
+}
+
+#[test]
+fn thumb2_fetch_checks_execute_permission_for_each_mapping() {
+    let mut profile = Profile::stm32h725vet6();
+    let flash = profile.memory.iter_mut().find(|r| r.base == FLASH).unwrap();
+    flash.size = 10;
+    let mut upper_half = flash.clone();
+    upper_half.name = "upper halfword".into();
+    upper_half.base = FLASH + 10;
+    upper_half.size = 2;
+    let firmware = image(FLASH, 0x2405_0000, &[0xf240]);
+
+    for (permissions, executable) in [("r", false), ("rx", true)] {
+        upper_half.permissions = permissions.into();
+        profile.memory.push(upper_half.clone());
+        let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+        engine
+            .bus_mut()
+            .load(upper_half.base, &0x1023u16.to_le_bytes())
+            .unwrap();
+        let step = engine.step();
+        if executable {
+            step.unwrap();
+            assert_eq!(engine.cpu().registers()[0], 0x123);
+        } else {
+            assert_eq!(engine.cpu().registers()[0], 0);
+            assert!(matches!(engine.state(), State::Faulted(_)));
+        }
+        profile.memory.pop();
+    }
+}
+
+#[test]
+fn failed_conditional_load_preserves_pc_and_it_state() {
+    // MVNS r0, r0; CMP r1, #0; IT EQ; LDREQ r1, [r0].
+    let firmware = image(FLASH, 0x2405_0000, &[0x43c0, 0x2900, 0xbf08, 0x6801]);
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    for _ in 0..3 {
+        engine.step().unwrap();
+    }
+    let registers = engine.cpu().registers();
+    let xpsr = engine.cpu().xpsr();
+    assert_eq!(registers[0], u32::MAX);
+    assert_eq!(registers[15], FLASH + 14);
+
+    engine.step().unwrap();
+    assert!(matches!(engine.state(), State::Faulted(_)));
+    assert_eq!(engine.cpu().registers(), registers);
+    assert_eq!(engine.cpu().xpsr(), xpsr);
 }
 
 #[test]

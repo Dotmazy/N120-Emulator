@@ -374,6 +374,7 @@ impl Device for LcdBus {
     }
 
     fn read(&self, offset: u32) -> u32 {
+        let _sample = stm32_emulator::perf::scope(stm32_emulator::perf::Area::Lcd);
         if offset == DATA {
             self.0.lock().unwrap().read_data()
         } else {
@@ -382,6 +383,7 @@ impl Device for LcdBus {
     }
 
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
+        let _sample = stm32_emulator::perf::scope(stm32_emulator::perf::Area::Lcd);
         if mask & 0xffff == 0 {
             return;
         }

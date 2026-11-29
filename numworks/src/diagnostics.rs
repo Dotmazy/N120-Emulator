@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::capture::save_lcd_png;
-use numworks::{Calculator, Firmware, Key};
+use numworks::{Calculator, Firmware, Key, KeyboardRevision};
 use stm32_emulator::State;
 use stm32_emulator::Width;
 
@@ -16,6 +16,15 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
     let internal = PathBuf::from(args.next().ok_or(usage)?);
     let external = PathBuf::from(args.next().ok_or(usage)?);
     let output = PathBuf::from(args.next().ok_or(usage)?);
+    let press_cycles = std::env::var("N120_EXERCISE_PRESS_CYCLES")
+        .ok()
+        .map_or(Ok(crate::SWITCH_DWELL), |value| value.parse::<u64>())?;
+    let release_cycles = std::env::var("N120_EXERCISE_RELEASE_CYCLES")
+        .ok()
+        .map_or(Ok(crate::SWITCH_DWELL), |value| value.parse::<u64>())?;
+    let observe_seconds = std::env::var("N120_EXERCISE_OBSERVE_SECONDS")
+        .ok()
+        .map_or(Ok(12), |value| value.parse::<u32>())?;
     let keys = args
         .map(|arg| {
             let index = arg.to_string_lossy().parse::<u8>()?;
@@ -25,6 +34,12 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
     let images = Firmware {
         internal: crate::read_image(&internal, 512 * 1024)?,
         slot_a: crate::read_image(&external, 8 * 1024 * 1024)?,
+        keyboard_revision: match std::env::var("N120_EXERCISE_KEYBOARD").as_deref() {
+            Ok("auto") | Err(std::env::VarError::NotPresent) => KeyboardRevision::Auto,
+            Ok("original") => KeyboardRevision::Original,
+            Ok("revised") => KeyboardRevision::Revised,
+            _ => return Err("N120_EXERCISE_KEYBOARD must be auto, original, or revised".into()),
+        },
         ..Firmware::default()
     };
     let mut calc = Calculator::boot(&images)?;
@@ -62,19 +77,24 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
     for (index, key) in keys.into_iter().enumerate() {
         for pressed in [true, false] {
             calc.key(key, pressed);
-            println!(
-                "key {} {} at cycle {}",
-                key.index(),
-                if pressed { "down" } else { "up" },
-                calc.cycles()
-            );
+            let edge = if pressed { "down" } else { "up" };
+            println!("key {} {edge} at cycle {}", key.index(), calc.cycles());
             for address in &watch {
                 println!(
                     "  {address:#010x} = {:?}",
                     calc.read_memory(*address, Width::Word)
                 );
             }
-            run_for_cycles(&mut calc, crate::SWITCH_DWELL)?;
+            run_for_cycles(
+                &mut calc,
+                if pressed {
+                    press_cycles
+                } else {
+                    release_cycles
+                },
+                key,
+                edge,
+            )?;
         }
         snapshot(&calc, &output, index + 1, &format!("key-{}", key.index()))?;
     }
@@ -87,17 +107,17 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
         .bus()
         .instruction_clock()
         .expect("calculator has a Cortex-M clock");
-    let start = clock.ticks();
+    let mut elapsed = GuestElapsed::new(clock.ticks());
     use std::fmt::Write as _;
-    let mut samples = String::from("guest_ticks,red,green,blue");
+    let mut samples = String::from("guest_ticks,red,green,blue,backlight");
     for address in &watch {
         write!(samples, ",{address:#010x}")?;
     }
     samples.push('\n');
     calc.run(None)?;
-    for index in 1..=48 {
-        let target = start + index * 16_000_000;
-        while clock.ticks() < target {
+    for index in 1..=(u64::from(observe_seconds) * 4) {
+        let target = index * 16_000_000;
+        while elapsed.ticks < target {
             if !tick(&mut calc) {
                 return Err(format!(
                     "LED observation stopped before sample {index}: {}",
@@ -105,15 +125,17 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
                 )
                 .into());
             }
+            elapsed.observe(clock.ticks());
         }
         let rgb = calc.exam_led();
         write!(
             samples,
-            "{},{},{},{}",
+            "{},{},{},{},{}",
             clock.ticks(),
             rgb[0],
             rgb[1],
-            rgb[2]
+            rgb[2],
+            calc.backlight_fraction(),
         )?;
         for address in &watch {
             if let Ok(value) = calc.read_memory(*address, Width::Word) {
@@ -132,6 +154,7 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
     }
     calc.pause();
     fs::write(output.join("led-samples.csv"), samples)?;
+    snapshot(&calc, &output, 99, "after-idle")?;
     println!("LED samples: {changes} transitions, min={minimum:?}, max={maximum:?}");
     for (name, address, offsets) in [
         ("GPIOB", 0x5802_0400, &[0, 0x14, 0x20][..]),
@@ -192,13 +215,39 @@ fn run(calc: &mut Calculator, budget: u64, lcd_writes: Option<u64>) -> Result<()
     Ok(())
 }
 
-fn run_for_cycles(calc: &mut Calculator, cycles: u64) -> Result<(), Box<dyn Error>> {
+struct GuestElapsed {
+    last_tick: u64,
+    ticks: u64,
+}
+
+impl GuestElapsed {
+    fn new(last_tick: u64) -> Self {
+        Self {
+            last_tick,
+            ticks: 0,
+        }
+    }
+
+    fn observe(&mut self, now: u64) {
+        // Firmware reset starts a new cycle epoch.
+        self.ticks += now.checked_sub(self.last_tick).unwrap_or(now);
+        self.last_tick = now;
+    }
+}
+
+fn run_for_cycles(
+    calc: &mut Calculator,
+    cycles: u64,
+    key: Key,
+    edge: &str,
+) -> Result<(), Box<dyn Error>> {
     let clock = calc.engine().bus().instruction_clock().unwrap();
-    let start = clock.ticks();
+    let clock_hz = f64::from(calc.engine().clock_hz());
+    let mut elapsed = GuestElapsed::new(clock.ticks());
     let mut backlight = calc.backlight();
     let wall = Instant::now();
     calc.run(None)?;
-    while clock.ticks().wrapping_sub(start) < cycles {
+    while elapsed.ticks < cycles {
         if !tick(calc) {
             if let Some(error) = calc.engine().lock_up() {
                 return Err(error.to_string().into());
@@ -209,13 +258,16 @@ fn run_for_cycles(calc: &mut Calculator, cycles: u64) -> Result<(), Box<dyn Erro
             )
             .into());
         }
+        elapsed.observe(clock.ticks());
         let visible = calc.backlight();
         if visible != backlight {
             println!(
-                "backlight={} at cycle {} ({} cycles, {:.3} ms after edge)",
+                "backlight={} at cycle {} after key {} {edge} ({} guest ticks, {:.3} guest ms, {:.3} host ms)",
                 visible,
                 clock.ticks(),
-                clock.ticks().wrapping_sub(start),
+                key.index(),
+                elapsed.ticks,
+                elapsed.ticks as f64 * 1000.0 / clock_hz,
                 wall.elapsed().as_secs_f64() * 1000.0
             );
             backlight = visible;
@@ -249,8 +301,10 @@ fn snapshot(
     let path = directory.join(format!("{number:02}-{label}.png"));
     save_lcd_png(&path, &pixels)?;
     println!(
-        "{label}: PC={:#010x} display_on={visible} backlight={:.1}% LCD_writes={} colors={} LED={:?}",
+        "{label}: PC={:#010x} instructions={} cycles={} display_on={visible} backlight={:.1}% LCD_writes={} colors={} LED={:?}",
         calc.engine().cpu().pc(),
+        calc.engine().executed(),
+        calc.cycles(),
         calc.backlight_fraction() * 100.0,
         calc.pixel_writes(),
         distinct.len(),
