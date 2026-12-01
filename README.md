@@ -126,9 +126,9 @@ The debugger advertises the ARM M-profile register layout and Thumb state. Regis
 
 ### Windows application updates
 
-Updates default to **Disabled**, which makes no startup request. Open **Preferences → Application updates** from the library or emulator to set a GitHub `owner/repository` and the SHA-256 fingerprint of the release signing certificate from a trusted source. **Prompt** offers a compatible release for approval, and **Automatic** stages a compatible release before a project opens. Startup check failures leave the library available without a notification. **Check for updates** gives feedback on demand.
+Updates default to **Disabled**, which makes no startup request. Open **Preferences → Application updates** to select **Automatic**, **Prompt**, or **Disabled**. The updater reads `version.json` from the `rust-emulator-autoupdate` branch of `Dotmazy/N120-Emulator`. **Prompt** offers **Don't update**, **Update now**, and **Update when closing**. **Automatic** stages a compatible update before a project opens. Startup check failures leave the library available without a notification. **Check for updates** gives feedback on demand.
 
-Publish stable SemVer GitHub releases with the matching signed executable `numworks-windows-x64.exe` or `numworks-windows-arm64.exe`. The executable's signed Windows version resource must identify the product as `NumWorks N120 Emulator` and match the release's major, minor, and patch version. The updater verifies the architecture, Authenticode trust, and configured signer pin before staging. A writable installation directory is required for the replacement and rollback copy. A signed release and signing fingerprint are required to validate a production installation.
+The manifest uses a stable SemVer `latest` value and platform filename fields `window`, `linux_x86_64`, and `linux_aarm64`. Files must be in the same branch directory as `version.json` or a subdirectory. Windows executables must have a valid Authenticode signature and the matching PE architecture. The updater also checks that the downloaded application's `--n120-version` output matches `latest`. It stages the file beside a writable installation, preserves a rollback copy, and restarts the application without a console window.
 
 ### Reference and current coverage
 
@@ -362,37 +362,16 @@ cargo test --locked --release -p numworks --bin numworks \
     linux_importer_attaches_and_reconnects -- --ignored --nocapture
 ```
 
-### Signed Linux updates
+### Linux updates
 
 The desktop supports **Disabled**, **Prompt**, and **Automatic** with the same
 startup behavior as Windows. Linux updates replace a user-writable ELF executable
 and restart it. Executables installed in a system-owned directory are updated by its
 administrator or package manager. The updater never requests elevation.
 
-Configure the GitHub `owner/repository`, absolute path to a trusted PEM release
-public key, and the key's SHA-256 fingerprint. Obtain both from a trusted channel.
-To get the fingerprint from the public key:
-
-```sh
-openssl pkey -pubin -in release-public.pem -outform DER | openssl dgst -sha256
-```
-
-Publish stable SemVer releases (for example, tag `v1.2.3`) with the raw executable
-named `numworks-linux-x86_64` or `numworks-linux-aarch64`, plus a matching
-`.sig` asset. Build with the same Cargo package version. On the signing machine,
-use an RSA or ECDSA release key to sign this manifest. The asset name and version
-are case-sensitive. The manifest uses LF and includes the final newline.
-
-```sh
-asset=numworks-linux-x86_64
-version=1.2.3
-digest=$(sha256sum "$asset")
-printf 'NumWorks N120 Emulator update v1\n%s\n%s\n%s\n' \
-    "$asset" "$version" "${digest%% *}" > release-manifest
-openssl dgst -sha256 -sign release-private.pem -out "$asset.sig" release-manifest
-```
-
-The updater reconstructs the manifest locally and verifies the signature against the
-pinned key before replacement. It keeps the previous executable until the restarted
-app renders successfully. CI artifacts are build outputs. Sign the executable on the
-release signing machine before publishing it as an update.
+The branch manifest selects `linux_x86_64` or `linux_aarm64` for the running
+architecture. The updater checks the ELF header and architecture, and keeps the
+previous executable until the restarted app renders successfully. Linux assets
+currently rely on HTTPS access to the fixed repository for provenance; the branch
+manifest format does not provide an independent signature or digest. Publish only
+trusted executables to that branch.

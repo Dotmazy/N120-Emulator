@@ -1,4 +1,4 @@
-//! GitHub release checks, signature verification and staged replacement.
+//! Branch manifest checks and staged replacement.
 
 use std::{
     error::Error,
@@ -23,15 +23,16 @@ use crate::{
 mod linux;
 #[cfg(target_os = "windows")]
 mod windows;
-use host::{asset_name, replace, verify, wait_for_exit};
+use host::{replace, verify, wait_for_exit};
 #[cfg(target_os = "linux")]
 use linux as host;
 #[cfg(target_os = "windows")]
 use windows as host;
 
-const PIN_ENV: &str = "N120_UPDATE_SIGNER";
 const READY_ENV: &str = "N120_UPDATE_READY";
 const SKIP_ENV: &str = "N120_UPDATE_SKIP_STARTUP";
+const SOURCE: &str =
+    "https://raw.githubusercontent.com/Dotmazy/N120-Emulator/rust-emulator-autoupdate";
 #[cfg(target_os = "linux")]
 const CANDIDATE: &str = "candidate";
 #[cfg(target_os = "windows")]
@@ -60,10 +61,6 @@ pub(crate) enum Policy {
 #[serde(default)]
 pub(crate) struct Settings {
     pub policy: Policy,
-    pub repository: String,
-    pub signer_sha256: String,
-    #[cfg(target_os = "linux")]
-    pub signing_key: PathBuf,
 }
 
 impl Settings {
@@ -76,32 +73,22 @@ impl Settings {
 }
 
 #[derive(Deserialize)]
-struct Release {
-    tag_name: String,
-    draft: bool,
-    prerelease: bool,
-    assets: Vec<Asset>,
-}
-
-#[derive(Clone, Deserialize)]
-struct Asset {
-    name: String,
-    browser_download_url: String,
-    size: u64,
+struct Manifest {
+    latest: String,
+    window: Option<String>,
+    linux_x86_64: Option<String>,
+    linux_aarm64: Option<String>,
 }
 
 struct Offer {
     version: Version,
-    asset: Asset,
-    #[cfg(target_os = "linux")]
-    signature: Asset,
+    asset: String,
 }
 
 struct Staged {
     destination: PathBuf,
     directory: PathBuf,
     version: Version,
-    signer: String,
 }
 
 enum Outcome {
@@ -124,6 +111,8 @@ pub(crate) struct Updates {
     message: Option<String>,
     restart: bool,
     ready: Option<(Staged, bool)>,
+    install_on_close: bool,
+    close_after_stage: bool,
 }
 
 impl Updates {
@@ -136,12 +125,25 @@ impl Updates {
 
     pub fn gate_project(&self) -> bool {
         self.restart
-            || self.ready.is_some()
+            || (self.ready.is_some() && !self.install_on_close)
             || self.job.as_ref().is_some_and(|job| job.before_project)
     }
 
     pub fn ready_to_install(&self) -> bool {
-        self.ready.is_some()
+        self.ready.is_some() && (!self.install_on_close || self.close_after_stage)
+    }
+
+    pub fn install_when_closing(&self) -> bool {
+        self.ready.is_some() && self.install_on_close
+    }
+
+    pub fn staging_for_close(&mut self) -> bool {
+        if self.install_on_close && self.job.is_some() {
+            self.close_after_stage = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn restarting(&self) -> bool {
@@ -152,6 +154,8 @@ impl Updates {
         let Some((staged, report)) = self.ready.take() else {
             return;
         };
+        self.install_on_close = false;
+        self.close_after_stage = false;
         let result = saved.and_then(|()| restart(&staged).map_err(|error| error.to_string()));
         match result {
             Ok(()) => {
@@ -226,8 +230,18 @@ impl Updates {
             Ok(Outcome::Current) if report => {
                 self.message = Some("No newer compatible release was found.".into())
             }
-            Ok(Outcome::Staged(update)) => self.ready = Some((update, report)),
-            Err(error) if report => self.message = Some(error),
+            Ok(Outcome::Staged(update)) => {
+                self.ready = Some((update, report));
+                if self.install_on_close {
+                    self.message =
+                        Some("Update is ready and will install when the app closes.".into());
+                }
+            }
+            Err(error) if report => {
+                self.install_on_close = false;
+                self.close_after_stage = false;
+                self.message = Some(error);
+            }
             _ => {}
         }
         ctx.request_repaint();
@@ -237,14 +251,25 @@ impl Updates {
         if let Some(version) = self.offer.as_ref().map(|offer| offer.version.to_string()) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Update {version} is available."));
-                if ui.button("Verify and install").clicked() {
+                if ui.button("Update now").clicked() {
                     let settings = self.settings.clone();
                     let offer = self.offer.take().unwrap();
+                    self.install_on_close = false;
                     self.launch(true, true, move || {
                         stage(&settings, offer).map(Outcome::Staged)
                     });
                 }
-                if ui.button("Later").clicked() {
+                if ui.button("Update when closing").clicked() {
+                    let settings = self.settings.clone();
+                    let offer = self.offer.take().unwrap();
+                    self.install_on_close = true;
+                    self.message =
+                        Some("Downloading update for installation when the app closes…".into());
+                    self.launch(true, false, move || {
+                        stage(&settings, offer).map(Outcome::Staged)
+                    });
+                }
+                if ui.button("Don't update").clicked() {
                     self.offer = None;
                 }
             });
@@ -254,29 +279,13 @@ impl Updates {
     pub fn settings_ui(&mut self, ui: &mut eframe::egui::Ui, path: Option<&Path>) {
         ui.group(|ui| {
             ui.heading("Application updates");
+            ui.label("Source: Dotmazy/N120-Emulator · rust-emulator-autoupdate");
             ui.add_enabled_ui(self.job.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.settings.policy, Policy::Automatic, "Automatic");
                     ui.selectable_value(&mut self.settings.policy, Policy::Prompt, "Prompt");
                     ui.selectable_value(&mut self.settings.policy, Policy::Disabled, "Disabled");
                 });
-                ui.label("GitHub repository");
-                ui.add(
-                    eframe::egui::TextEdit::singleline(&mut self.settings.repository)
-                        .hint_text("owner/repository"),
-                );
-                #[cfg(target_os = "windows")]
-                ui.label("Signing certificate SHA-256");
-                #[cfg(target_os = "linux")]
-                {
-                    ui.label("Release public key (PEM)");
-                    let mut path = self.settings.signing_key.to_string_lossy().into_owned();
-                    if ui.text_edit_singleline(&mut path).changed() {
-                        self.settings.signing_key = PathBuf::from(path);
-                    }
-                    ui.label("Release public key SHA-256 (DER)");
-                }
-                ui.text_edit_singleline(&mut self.settings.signer_sha256);
                 if ui.button("Save update settings").clicked() {
                     self.message = Some(match save_settings(path, &self.settings) {
                         Ok(()) => "Update settings saved.".into(),
@@ -296,103 +305,41 @@ impl Updates {
 
 fn save_settings(path: Option<&Path>, settings: &Settings) -> Result<(), Box<dyn Error>> {
     let path = path.ok_or("The application configuration directory is unavailable")?;
-    if settings.policy != Policy::Disabled {
-        validated_source(settings)?;
-    }
     fs::create_dir_all(path.parent().ok_or("missing settings directory")?)?;
     write_file_atomically(path, &serde_json::to_vec_pretty(settings)?)?;
     Ok(())
 }
 
-fn validated_source(settings: &Settings) -> Result<(&str, &str), Box<dyn Error>> {
-    let repo = settings.repository.trim();
-    let (owner, name) = repo
-        .split_once('/')
-        .ok_or("Set the GitHub repository as owner/repository.")?;
-    if ![owner, name].into_iter().all(|part| {
-        !part.is_empty()
-            && !matches!(part, "." | "..")
-            && part
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-    }) {
-        return Err("Set the GitHub repository as owner/repository.".into());
-    }
-    let signer = settings.signer_sha256.trim();
-    if signer.len() != 64 || !signer.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Set the release signer’s 64-digit SHA-256 fingerprint.".into());
-    }
-    #[cfg(target_os = "linux")]
-    if !settings.signing_key.is_absolute() {
-        return Err("Set the absolute path to the trusted release public key.".into());
-    }
-    Ok((repo, signer))
-}
-
-fn check(settings: &Settings) -> Result<Option<Offer>, Box<dyn Error>> {
-    let (repo, _) = validated_source(settings)?;
-    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+fn check(_settings: &Settings) -> Result<Option<Offer>, Box<dyn Error>> {
+    let url = format!("{SOURCE}/version.json");
     let mut curl = curl(3, MAX_METADATA)?;
-    let output = command_output(
-        curl.args(["--header", "Accept: application/vnd.github+json", &url]),
-        Duration::from_secs(4),
-        MAX_METADATA,
-    )?;
-    select_release(&output, repo, &Version::parse(env!("CARGO_PKG_VERSION"))?)
+    let output = command_output(curl.arg(&url), Duration::from_secs(4), MAX_METADATA)?;
+    select_manifest(&output, &Version::parse(env!("CARGO_PKG_VERSION"))?)
 }
 
-fn select_release(
-    bytes: &[u8],
-    repo: &str,
-    current: &Version,
-) -> Result<Option<Offer>, Box<dyn Error>> {
-    let release: Release = serde_json::from_slice(bytes)?;
-    let tag = release
-        .tag_name
-        .strip_prefix('v')
-        .unwrap_or(&release.tag_name);
-    let version = Version::parse(tag)?;
-    if release.draft
-        || release.prerelease
-        || !version.pre.is_empty()
-        || version.cmp_precedence(current).is_le()
-    {
+fn select_manifest(bytes: &[u8], current: &Version) -> Result<Option<Offer>, Box<dyn Error>> {
+    let manifest: Manifest = serde_json::from_slice(bytes)?;
+    let version = Version::parse(&manifest.latest)?;
+    if version.cmp_precedence(current).is_le() {
         return Ok(None);
     }
-    let (filename, _) = asset_name()?;
-    let expected_url = format!(
-        "https://github.com/{repo}/releases/download/{}/{filename}",
-        release.tag_name
-    );
-    #[cfg(target_os = "linux")]
-    let signatures = release.assets.iter();
-    let asset = release.assets.iter().find(|asset| {
-        asset.name == filename
-            && asset.browser_download_url == expected_url
-            && (4096..=MAX_ASSET).contains(&asset.size)
-    });
-    let Some(asset) = asset else {
-        return Ok(None);
-    };
-    #[cfg(target_os = "linux")]
-    let signature = {
-        let name = format!("{filename}.sig");
-        let url = format!("{expected_url}.sig");
-        let Some(signature) = signatures.into_iter().find(|entry| {
-            entry.name == name
-                && entry.browser_download_url == url
-                && (1..=8192).contains(&entry.size)
-        }) else {
-            return Ok(None);
-        };
-        signature.clone()
-    };
-    Ok(Some(Offer {
-        version,
-        asset: asset.clone(),
-        #[cfg(target_os = "linux")]
-        signature,
-    }))
+    let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64" | "aarch64") => manifest.window,
+        ("linux", "x86_64") => manifest.linux_x86_64,
+        ("linux", "aarch64") => manifest.linux_aarm64,
+        _ => None,
+    }
+    .ok_or("No update executable is listed for this platform.")?;
+    if asset.split('/').any(|part| {
+        part.is_empty()
+            || matches!(part, "." | "..")
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    }) {
+        return Err("The update executable path must stay within the update branch.".into());
+    }
+    Ok(Some(Offer { version, asset }))
 }
 
 fn curl(seconds: u64, max_size: u64) -> io::Result<Command> {
@@ -419,7 +366,7 @@ fn curl(seconds: u64, max_size: u64) -> io::Result<Command> {
 }
 
 fn stage(settings: &Settings, offer: Offer) -> Result<Staged, Box<dyn Error>> {
-    let (_, pin) = validated_source(settings)?;
+    let _ = settings;
     let destination = std::env::current_exe()?.canonicalize()?;
     let parent = destination
         .parent()
@@ -430,9 +377,7 @@ fn stage(settings: &Settings, offer: Offer) -> Result<Staged, Box<dyn Error>> {
     let staged = directory.join(CANDIDATE);
     let result = (|| {
         download(&offer.asset, &staged)?;
-        #[cfg(target_os = "linux")]
-        host::prepare(settings, &offer, &directory)?;
-        verify(&staged, pin, &offer.version)?;
+        verify_candidate(&staged, &offer.version)?;
         #[cfg(target_os = "linux")]
         host::make_executable(&staged)?;
         fs::copy(&destination, directory.join(HELPER))?;
@@ -440,7 +385,6 @@ fn stage(settings: &Settings, offer: Offer) -> Result<Staged, Box<dyn Error>> {
             destination,
             directory: directory.clone(),
             version: offer.version,
-            signer: pin.into(),
         })
     })();
     if result.is_err() {
@@ -449,20 +393,34 @@ fn stage(settings: &Settings, offer: Offer) -> Result<Staged, Box<dyn Error>> {
     result
 }
 
-fn download(asset: &Asset, path: &Path) -> Result<(), Box<dyn Error>> {
-    let mut curl = curl(15, asset.size)?;
+fn download(asset: &str, path: &Path) -> Result<(), Box<dyn Error>> {
+    let mut curl = curl(15, MAX_ASSET)?;
+    let url = format!("{SOURCE}/{asset}");
     command_output(
         curl.args(["--location", "--max-redirs", "4", "--output"])
             .arg(path)
-            .arg(&asset.browser_download_url),
+            .arg(&url),
         Duration::from_secs(16),
         8192,
     )?;
     let file = fs::OpenOptions::new().read(true).write(true).open(path)?;
-    if file.metadata()?.len() != asset.size {
-        return Err("Release asset length does not match GitHub's metadata.".into());
+    if !(4096..=MAX_ASSET).contains(&file.metadata()?.len()) {
+        return Err("Update executable size is invalid.".into());
     }
     file.sync_all()?;
+    Ok(())
+}
+
+fn verify_candidate(path: &Path, version: &Version) -> Result<(), Box<dyn Error>> {
+    verify(path, version)?;
+    let output = command_output(
+        Command::new(path).arg("--n120-version"),
+        Duration::from_secs(3),
+        64,
+    )?;
+    if String::from_utf8(output)?.trim() != version.to_string() {
+        return Err("The update executable version does not match version.json.".into());
+    }
     Ok(())
 }
 
@@ -470,8 +428,6 @@ fn clean_stage(directory: &Path) {
     for file in [CANDIDATE, HELPER] {
         let _ = fs::remove_file(directory.join(file));
     }
-    #[cfg(target_os = "linux")]
-    host::clean_stage(directory);
     let _ = fs::remove_dir(directory);
 }
 
@@ -483,7 +439,6 @@ fn restart(update: &Staged) -> io::Result<()> {
         .arg(std::process::id().to_string())
         .arg(&update.destination)
         .arg(update.version.to_string())
-        .env(PIN_ENV, &update.signer)
         .spawn()?;
     Ok(())
 }
@@ -496,7 +451,6 @@ pub(crate) fn apply(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<
         .parse()?;
     let destination = PathBuf::from(args.next().ok_or("missing destination")?).canonicalize()?;
     let version = Version::parse(&args.next().ok_or("missing version")?.to_string_lossy())?;
-    let pin = std::env::var(PIN_ENV)?;
     let helper = std::env::current_exe()?.canonicalize()?;
     let directory = helper.parent().ok_or("missing staging directory")?;
     if args.next().is_some()
@@ -505,8 +459,6 @@ pub(crate) fn apply(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<
             .file_name()
             .is_some_and(|name| name.to_string_lossy().starts_with(".n120-update-"))
         || helper.file_name() != Some(OsStr::new(HELPER))
-        || pin.len() != 64
-        || !pin.bytes().all(|byte| byte.is_ascii_hexdigit())
         || !version.pre.is_empty()
         || version
             .cmp_precedence(&Version::parse(env!("CARGO_PKG_VERSION"))?)
@@ -517,29 +469,25 @@ pub(crate) fn apply(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<
     let candidate = directory.join(CANDIDATE);
     let backup = directory.join(BACKUP);
     let marker = directory.join("healthy");
-    let verification = verify(&candidate, &pin, &version);
+    let verification = verify_candidate(&candidate, &version);
     wait_for_exit(pid)?;
     if verification.is_err() || replace(&destination, &candidate, Some(&backup)).is_err() {
         if !destination.exists() && backup.is_file() {
             fs::rename(&backup, &destination)?;
         }
-        #[cfg(target_os = "linux")]
         clean_stage(directory);
         restart_installed(&destination)?;
         return Ok(());
     }
-    let started = Command::new(&destination)
-        .env(SKIP_ENV, "1")
-        .env(READY_ENV, &marker)
-        .env_remove(PIN_ENV)
-        .spawn();
+    let mut launch = Command::new(&destination);
+    hide_console(&mut launch);
+    let started = launch.env(SKIP_ENV, "1").env(READY_ENV, &marker).spawn();
     if let Ok(mut child) = started {
         let deadline = Instant::now() + Duration::from_secs(15);
         while Instant::now() < deadline {
             if marker.is_file() {
                 let _ = fs::remove_file(&marker);
                 let _ = fs::remove_file(&backup);
-                #[cfg(target_os = "linux")]
                 clean_stage(directory);
                 return Ok(());
             }
@@ -552,18 +500,15 @@ pub(crate) fn apply(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<
         let _ = child.wait();
     }
     replace(&destination, &backup, None)?;
-    #[cfg(target_os = "linux")]
     clean_stage(directory);
     restart_installed(&destination)?;
     Ok(())
 }
 
 fn restart_installed(destination: &Path) -> io::Result<()> {
-    Command::new(destination)
-        .env(SKIP_ENV, "1")
-        .env_remove(READY_ENV)
-        .env_remove(PIN_ENV)
-        .spawn()?;
+    let mut command = Command::new(destination);
+    hide_console(&mut command);
+    command.env(SKIP_ENV, "1").env_remove(READY_ENV).spawn()?;
     Ok(())
 }
 
@@ -628,23 +573,49 @@ fn command_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn disabled_startup_never_starts_the_network_worker() {
         let mut updates = Updates {
             settings: Settings {
                 policy: Policy::Disabled,
-                repository: "owner/repo".into(),
-                signer_sha256: "A".repeat(64),
-                #[cfg(target_os = "linux")]
-                signing_key: PathBuf::new(),
             },
             ..Updates::default()
         };
         updates.startup();
         assert!(updates.job.is_none());
         assert!(!updates.gate_project());
+    }
+
+    #[test]
+    fn old_repository_and_signer_settings_are_ignored() {
+        let settings: Settings = serde_json::from_str(
+            r#"{"policy":"prompt","repository":"old/repo","signer_sha256":"old"}"#,
+        )
+        .unwrap();
+        assert_eq!(settings.policy, Policy::Prompt);
+        assert_eq!(
+            serde_json::to_string(&settings).unwrap(),
+            r#"{"policy":"prompt"}"#
+        );
+    }
+
+    #[test]
+    fn deferred_update_does_not_gate_projects_until_close() {
+        let mut updates = Updates {
+            install_on_close: true,
+            ..Updates::default()
+        };
+        let (send, receiver) = mpsc::channel();
+        updates.job = Some(Job {
+            receiver,
+            report_failure: true,
+            before_project: false,
+        });
+        assert!(!updates.gate_project());
+        assert!(updates.staging_for_close());
+        assert!(updates.close_after_stage);
+        drop(send);
     }
 
     #[test]
@@ -673,55 +644,35 @@ mod tests {
     }
 
     #[test]
-    fn updates_require_stable_semver_and_a_matching_repository_asset() {
-        let (asset, _) = asset_name().unwrap();
-        let response = |version: &str, origin: &str, prerelease: bool| {
-            let url = format!("https://github.com/{origin}/releases/download/{version}/{asset}");
-            json!({
-                "tag_name": version, "draft": false, "prerelease": prerelease,
-                "assets": [
-                    {"name": asset, "size": 4096, "browser_download_url": url},
-                    {"name": format!("{asset}.sig"), "size": 256, "browser_download_url": format!("{url}.sig")},
-                ],
-            }).to_string().into_bytes()
+    fn manifest_selects_newer_version_and_platform_asset() {
+        let response = |version: &str, asset: &str| {
+            format!(
+                "{{\"latest\":\"{version}\",\"window\":\"{asset}\",\"linux_x86_64\":\"{asset}\",\"linux_aarm64\":\"{asset}\"}}"
+            )
         };
         let installed = Version::parse("0.9.0").unwrap();
-        for (tag, origin, prerelease) in [
-            ("v0.8.9", "owner/repo", false),
-            ("v0.9.0+rebuild", "owner/repo", false),
-            ("v1.0.0", "another/repo", false),
-            ("v1.0.0-rc.1", "owner/repo", true),
-        ] {
+        for version in ["0.8.9", "0.9.0"] {
             assert!(
-                select_release(&response(tag, origin, prerelease), "owner/repo", &installed)
+                select_manifest(response(version, "new.exe").as_bytes(), &installed)
                     .unwrap()
                     .is_none()
             );
         }
-        let selected = select_release(
-            &response("v0.10.0", "owner/repo", false),
-            "owner/repo",
-            &installed,
-        )
-        .unwrap()
-        .unwrap();
+        let selected = select_manifest(response("0.10.0", "new.exe").as_bytes(), &installed)
+            .unwrap()
+            .unwrap();
         assert_eq!(selected.version, Version::new(0, 10, 0));
-        assert!(select_release(b"invalid metadata", "owner/repo", &installed).is_err());
-        #[cfg(target_os = "linux")]
-        {
-            let mut release: serde_json::Value =
-                serde_json::from_slice(&response("v0.10.0", "owner/repo", false)).unwrap();
-            release["assets"][1]["browser_download_url"] = json!("https://example.com/other.sig");
-            assert!(
-                select_release(
-                    &serde_json::to_vec(&release).unwrap(),
-                    "owner/repo",
-                    &installed
-                )
+        assert_eq!(selected.asset, "new.exe");
+        assert_eq!(
+            select_manifest(response("1.0.0", "builds/new.exe").as_bytes(), &installed)
                 .unwrap()
-                .is_none()
-            );
-        }
+                .unwrap()
+                .asset,
+            "builds/new.exe"
+        );
+        assert!(select_manifest(b"invalid metadata", &installed).is_err());
+        assert!(select_manifest(response("1.0.0", "../evil").as_bytes(), &installed).is_err());
+        assert!(select_manifest(response("1.0.0", "https:evil").as_bytes(), &installed).is_err());
     }
 
     #[test]

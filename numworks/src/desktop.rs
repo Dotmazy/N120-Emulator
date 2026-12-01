@@ -2432,6 +2432,21 @@ impl Desktop {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             return;
         }
+        if ctx.input(|input| input.viewport().close_requested())
+            && self.updates.install_when_closing()
+        {
+            let saved = self.save_on_leave().map_err(|error| error.to_string());
+            self.updates.install(ctx, saved);
+            if !self.updates.restarting() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        if ctx.input(|input| input.viewport().close_requested()) && self.updates.staging_for_close()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            return;
+        }
         if self.close_after_usb && self.local_usb.is_none() {
             self.close_after_usb = false;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

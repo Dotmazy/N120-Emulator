@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::Threading::{OpenProcess, WaitForSingleObject},
 };
 
-use super::{PIN_ENV, command_output};
+use super::command_output;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 
 pub(super) fn asset_name() -> Result<(&'static str, u16), Box<dyn Error>> {
@@ -41,7 +41,7 @@ fn system_tool(name: &str) -> io::Result<PathBuf> {
     Ok(root.join("System32").join(name))
 }
 
-pub(super) fn verify(path: &Path, pin: &str, version: &Version) -> Result<(), Box<dyn Error>> {
+pub(super) fn verify(path: &Path, _version: &Version) -> Result<(), Box<dyn Error>> {
     use std::io::{Seek, SeekFrom};
     let mut file = fs::File::open(path)?;
     let mut header = [0; 64];
@@ -63,21 +63,11 @@ $ErrorActionPreference = 'Stop'
 $path = $env:N120_VERIFY_EXECUTABLE
 $signature = Get-AuthenticodeSignature -LiteralPath $path
 if ($signature.Status -ne 'Valid' -or !$signature.SignerCertificate) { throw 'Authenticode verification failed.' }
-$hash = [System.Security.Cryptography.SHA256]::Create()
-try { $pin = [BitConverter]::ToString($hash.ComputeHash($signature.SignerCertificate.RawData)).Replace('-', '') }
-finally { $hash.Dispose() }
-if ($pin -ne $env:N120_UPDATE_SIGNER) { throw 'The certificate does not match the configured signing certificate.' }
-$info = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($path)
-$version = '{0}.{1}.{2}' -f $info.FileMajorPart,$info.FileMinorPart,$info.FileBuildPart
-if ($info.ProductName -ne 'NumWorks N120 Emulator' -or $version -ne $env:N120_VERIFY_VERSION) { throw 'Signed product or file version does not match the release.' }
 "#;
-    let expected = format!("{}.{}.{}", version.major, version.minor, version.patch);
     command_output(
         Command::new(system_tool(r"WindowsPowerShell\v1.0\powershell.exe")?)
             .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-            .env("N120_VERIFY_EXECUTABLE", path)
-            .env(PIN_ENV, pin)
-            .env("N120_VERIFY_VERSION", expected),
+            .env("N120_VERIFY_EXECUTABLE", path),
         Duration::from_secs(8),
         8192,
     )?;

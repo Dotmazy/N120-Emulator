@@ -29,6 +29,10 @@ use numworks::{Calculator, Firmware, UsbControl};
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref().is_some_and(|arg| arg == "--n120-version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     if first
         .as_deref()
