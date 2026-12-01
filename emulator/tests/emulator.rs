@@ -1135,7 +1135,10 @@ fn delay_loops_fast_forward_while_running_but_single_step_exactly() {
     let code = [0x20c8, 0x3801, 0xd1fd, 0x2101, 0xe7fe];
     let profile = Profile::stm32h725vet6();
     let boot = |engine: &mut Engine| {
-        engine.bus_mut().map_cortex_system(profile.cpu, FLASH).unwrap();
+        engine
+            .bus_mut()
+            .map_cortex_system(profile.cpu, FLASH)
+            .unwrap();
     };
     let firmware = image(FLASH, 0x2405_0000, &code);
 

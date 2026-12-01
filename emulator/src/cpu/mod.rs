@@ -68,6 +68,8 @@ struct Block {
     entries: Box<[Entry]>,
     runs: u32,
     native: Option<jit::BlockFn>,
+    /// Whether `native` is the optimized recompilation.
+    optimized: bool,
 }
 
 impl Block {
@@ -106,6 +108,7 @@ impl Block {
             entries: entries.into_boxed_slice(),
             runs: 0,
             native: None,
+            optimized: false,
         })
     }
 }
@@ -133,27 +136,49 @@ fn ends_block(instruction: Option<Instruction>) -> bool {
 pub(crate) struct BlockCache {
     epoch: u64,
     slots: Box<[Option<Box<Block>>]>,
-    jit: Option<jit::Jit>,
+    native: Native,
+    /// Native blocks installed since the cache was last cleared.
+    compiled: usize,
     tlb: Box<jit::Tlb>,
+}
+
+/// How hot blocks get native code.
+enum Native {
+    None,
+    /// Compile on the emulation thread before the block's next run.
+    Inline(Box<jit::Jit>),
+    /// Compile on a background thread; blocks are interpreted until then.
+    Background(jit::Compiler),
 }
 
 impl BlockCache {
     const SLOT_BITS: u32 = 15;
     /// Runs before a block is worth compiling.
     const HOT: u32 = 32;
+    /// Runs before a block is worth recompiling with the slower, better
+    /// register allocator, off the emulation thread.
+    const HOTTER: u32 = 1024;
     /// Compiled blocks kept before all code memory is released.
     const MAX_COMPILED: usize = 20_000;
 
     pub(crate) fn new(kind: CpuType) -> Self {
+        // shortcut: native code assumes Cortex-M7 alignment rules, and is
+        // untested on Android, where executable memory may be refused;
+        // those keep the block interpreter.
+        let supported = kind == CpuType::CortexM7 && cfg!(not(target_os = "android"));
+        // Unit tests compile inline so native code runs deterministically.
+        let native = if !supported {
+            Native::None
+        } else if cfg!(test) {
+            jit::Jit::new(false).map_or(Native::None, |jit| Native::Inline(Box::new(jit)))
+        } else {
+            jit::Compiler::new().map_or(Native::None, Native::Background)
+        };
         Self {
             epoch: 0,
             slots: (0..1 << Self::SLOT_BITS).map(|_| None).collect(),
-            // shortcut: native code assumes Cortex-M7 alignment rules, and is
-            // untested on Android, where executable memory may be refused;
-            // those keep the block interpreter.
-            jit: (kind == CpuType::CortexM7 && cfg!(not(target_os = "android")))
-                .then(jit::Jit::new)
-                .flatten(),
+            native,
+            compiled: 0,
             tlb: jit::Tlb::new(),
         }
     }
@@ -161,10 +186,74 @@ impl BlockCache {
     /// Drop every block, and with them all native code.
     fn clear(&mut self) {
         self.slots.iter_mut().for_each(|slot| *slot = None);
-        if let Some(jit) = &mut self.jit
-            && jit.compiled > 0
-        {
-            self.jit = jit::Jit::new();
+        if self.compiled > 0 {
+            match &mut self.native {
+                Native::None => {}
+                Native::Inline(jit) => {
+                    if let Some(new) = jit::Jit::new(false) {
+                        let old = std::mem::replace(&mut **jit, new);
+                        // SAFETY: the blocks holding its function pointers are
+                        // gone, and no native code runs while the cache is
+                        // borrowed mutably.
+                        unsafe { old.free_memory() };
+                    } else {
+                        self.native = Native::None;
+                    }
+                }
+                Native::Background(compiler) => compiler.retire(),
+            }
+        }
+        self.compiled = 0;
+    }
+
+    /// Request or produce native code for a block that just became hot, or
+    /// optimized code for one that became very hot.
+    fn compile(&mut self, slot: usize, optimize: bool) {
+        let block = self.slots[slot].as_mut().unwrap();
+        match &mut self.native {
+            Native::None => {}
+            Native::Inline(_) if optimize => {}
+            Native::Inline(jit) => {
+                block.native = jit.compile(block.pc, &block.entries);
+                self.compiled += usize::from(block.native.is_some());
+            }
+            Native::Background(compiler) => compiler.request(jit::Request {
+                generation: compiler.generation(),
+                optimize,
+                slot,
+                pc: block.pc,
+                version: block.version,
+                entries: block.entries.clone(),
+            }),
+        }
+    }
+
+    /// Install native code the background compiler finished, if its block
+    /// is still cached unchanged.
+    fn collect(&mut self) {
+        let Native::Background(compiler) = &mut self.native else {
+            return;
+        };
+        if compiler.outstanding == 0 {
+            return;
+        }
+        while let Some(done) = compiler.try_result() {
+            if done.generation != compiler.generation() {
+                continue;
+            }
+            if let Some(block) = &mut self.slots[done.slot]
+                && block.pc == done.pc
+                && block.version == done.version
+                && block.entries.len() == done.length
+                && !block.optimized
+                && let Some(code) = done.code
+            {
+                // An earlier native version stays mapped until the
+                // generation retires.
+                self.compiled += 1;
+                block.native = Some(code);
+                block.optimized = done.optimized;
+            }
         }
     }
 }
@@ -492,15 +581,14 @@ impl Cpu {
             Ok(true) => return (Ok(StepOutcome::Waiting), 0),
             Err(error) => return (Err(error), 0),
         }
-        if blocks.epoch != bus.code_epoch()
-            || blocks.jit.as_ref().is_some_and(|jit| jit.compiled >= BlockCache::MAX_COMPILED)
-        {
+        if blocks.epoch != bus.code_epoch() || blocks.compiled >= BlockCache::MAX_COMPILED {
             blocks.clear();
             blocks.epoch = bus.code_epoch();
         }
+        blocks.collect();
         let pc = self.pc();
-        let BlockCache { slots, jit, tlb, .. } = blocks;
-        let slot = &mut slots[(pc >> 1) as usize & ((1 << BlockCache::SLOT_BITS) - 1)];
+        let index = (pc >> 1) as usize & ((1 << BlockCache::SLOT_BITS) - 1);
+        let slot = &mut blocks.slots[index];
         if !slot.as_ref().is_some_and(|block| {
             block.pc == pc && bus.code_valid(block.source, block.version, true)
         }) {
@@ -508,14 +596,19 @@ impl Cpu {
         }
         let Some(block) = slot else {
             // Uncacheable code still runs, one instruction at a time.
-            return (self.fetch_and_execute(bus, None, idle_ticks, |_| (false, None)), 0);
+            return (
+                self.fetch_and_execute(bus, None, idle_ticks, |_| (false, None)),
+                0,
+            );
         };
         block.runs = block.runs.saturating_add(1);
-        if block.runs == BlockCache::HOT
-            && let Some(jit) = jit
-        {
-            block.native = jit.compile(block);
+        if block.runs == BlockCache::HOT {
+            blocks.compile(index, false);
+        } else if block.runs == BlockCache::HOTTER {
+            blocks.compile(index, true);
         }
+        let BlockCache { slots, tlb, .. } = blocks;
+        let block = slots[index].as_mut().unwrap();
         // Native code runs whole blocks; a block that may need to stop early
         // for the budget or a due interrupt check is interpreted instead.
         let length = block.entries.len() as u64;
@@ -751,12 +844,14 @@ impl Cpu {
         let previous = self.clone();
         self.registers[15] = next_pc;
         self.it = next_it;
-        let result = self.execute(bus, pc, instruction, unsupported).and_then(|outcome| {
-            if self.xpsr & 0x1ff != 0 && is_exception_return(self.pc()) {
-                self.return_from_interrupt(bus)?;
-            }
-            Ok(outcome)
-        });
+        let result = self
+            .execute(bus, pc, instruction, unsupported)
+            .and_then(|outcome| {
+                if self.xpsr & 0x1ff != 0 && is_exception_return(self.pc()) {
+                    self.return_from_interrupt(bus)?;
+                }
+                Ok(outcome)
+            });
         if result.is_err() {
             *self = previous;
         } else {

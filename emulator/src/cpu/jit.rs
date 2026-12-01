@@ -17,12 +17,12 @@ use cranelift_codegen::{
     isa::TargetFrontendConfig,
     settings::{self, Configurable},
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module, default_libcall_names};
 
 use super::{
-    Block, C, Cpu, CpuError, N, StepOutcome, V, Z,
+    Block, C, Cpu, CpuError, Entry, N, StepOutcome, V, Z,
     decode::{Adjust, Alu, Instruction, Operand},
 };
 use crate::memory::{Bus, Width};
@@ -63,6 +63,9 @@ pub(super) struct Tlb {
     read: [TlbEntry; TLB_SLOTS],
     write: [TlbEntry; TLB_SLOTS],
     epoch: u64,
+    /// Guest pages, per slot, known to stay off the direct path for this
+    /// epoch (devices, unmapped space), so helpers skip the lookup.
+    never: [[u32; TLB_SLOTS]; 2],
 }
 
 impl Tlb {
@@ -75,6 +78,7 @@ impl Tlb {
             read: [empty; TLB_SLOTS],
             write: [empty; TLB_SLOTS],
             epoch: u64::MAX,
+            never: [[u32::MAX; TLB_SLOTS]; 2],
         })
     }
 
@@ -84,16 +88,30 @@ impl Tlb {
             for entry in self.read.iter_mut().chain(&mut self.write) {
                 entry.tag = u32::MAX;
             }
+            self.never = [[u32::MAX; TLB_SLOTS]; 2];
             self.epoch = bus.memory_epoch();
         }
     }
 
     fn fill(&mut self, bus: &mut Bus, address: u32, write: bool) {
         self.sync(bus);
-        if let Some(host) = bus.fast_page(address, write) {
-            let page = address >> 12;
-            let table = if write { &mut self.write } else { &mut self.read };
-            table[page as usize % TLB_SLOTS] = TlbEntry { tag: page, host };
+        let page = address >> 12;
+        let slot = page as usize % TLB_SLOTS;
+        let never = &mut self.never[usize::from(write)][slot];
+        if *never == page {
+            return;
+        }
+        match bus.fast_page(address, write) {
+            Ok(host) => {
+                let table = if write {
+                    &mut self.write
+                } else {
+                    &mut self.read
+                };
+                table[slot] = TlbEntry { tag: page, host };
+            }
+            Err(true) => *never = page,
+            Err(false) => {}
         }
     }
 }
@@ -105,24 +123,33 @@ unsafe impl Send for Tlb {}
 /// run.
 const FAULT: u32 = u32::MAX;
 
-
 pub(super) struct Jit {
     module: JITModule,
     context: Context,
     builder: FunctionBuilderContext,
-    pub(super) compiled: usize,
 }
 
 // The module is only used through the block cache that owns it.
 unsafe impl Send for Jit {}
 
 impl Jit {
-    pub(super) fn new() -> Option<Self> {
+    /// A code generator. `optimize` trades compile time for faster code
+    /// with fewer register spills.
+    pub(super) fn new(optimize: bool) -> Option<Self> {
         let mut flags = settings::builder();
         flags.set("opt_level", "none").ok()?;
         flags.set("is_pic", "false").ok()?;
         flags.set("enable_verifier", "false").ok()?;
-        flags.set("regalloc_algorithm", "single_pass").ok()?;
+        flags
+            .set(
+                "regalloc_algorithm",
+                if optimize {
+                    "backtracking"
+                } else {
+                    "single_pass"
+                },
+            )
+            .ok()?;
         flags.set("use_colocated_libcalls", "false").ok()?;
         let isa = cranelift_native::builder()
             .ok()?
@@ -133,14 +160,22 @@ impl Jit {
             context: module.make_context(),
             builder: FunctionBuilderContext::new(),
             module,
-            compiled: 0,
         })
     }
 
-    /// Compile `block`, or `None` when nothing in it has native code.
-    pub(super) fn compile(&mut self, block: &Block) -> Option<BlockFn> {
-        if !block
-            .entries
+    /// Release all code memory. A dropped `JITModule` leaks its code so
+    /// that function pointers stay valid.
+    ///
+    /// # Safety
+    /// No function compiled by this module may run or be called afterwards.
+    pub(super) unsafe fn free_memory(self) {
+        unsafe { self.module.free_memory() };
+    }
+
+    /// Compile the block of `entries` at `pc`, or `None` when nothing in it
+    /// has native code.
+    pub(super) fn compile(&mut self, pc: u32, entries: &[Entry]) -> Option<BlockFn> {
+        if !entries
             .iter()
             .any(|entry| native(entry.first, entry.instruction))
         {
@@ -156,24 +191,182 @@ impl Jit {
         let function = signature(&[pointer, pointer], I32);
         let helpers = [
             signature(&[pointer, pointer, I32, I32], I32),
-            signature(&[pointer, I32, I32, I32], I64),
-            signature(&[pointer, I32, I32, I32, I32], I32),
-            signature(&[pointer, I32, pointer, I32, I32, I32], I32),
+            signature(&[pointer, I32, I32, I32, I64], I64),
+            signature(&[pointer, I32, I32, I32, I32, I64], I32),
+            signature(&[pointer, I32, pointer, I32, I32, I32, I64], I32),
         ];
         let id = self.module.declare_anonymous_function(&function).ok()?;
         self.context.func.signature = function;
         let config = self.module.target_config();
         {
             let builder = FunctionBuilder::new(&mut self.context.func, &mut self.builder);
-            Gen::new(builder, pointer, helpers).block(block, config);
+            Gen::new(builder, pointer, helpers).block(pc, entries, config);
         }
         let defined = self.module.define_function(id, &mut self.context);
         self.module.clear_context(&mut self.context);
         defined.ok()?;
         self.module.finalize_definitions().ok()?;
-        self.compiled += 1;
         // SAFETY: the function was generated with the `BlockFn` signature.
         Some(unsafe { transmute::<*const u8, BlockFn>(self.module.get_finalized_function(id)) })
+    }
+}
+
+/// A block to compile off the emulation thread.
+pub(super) struct Request {
+    pub(super) generation: u64,
+    pub(super) optimize: bool,
+    pub(super) slot: usize,
+    pub(super) pc: u32,
+    pub(super) version: u64,
+    pub(super) entries: Box<[Entry]>,
+}
+
+/// Native code for a `Request`, valid while its generation is current.
+pub(super) struct Compiled {
+    pub(super) generation: u64,
+    pub(super) optimized: bool,
+    pub(super) slot: usize,
+    pub(super) pc: u32,
+    pub(super) version: u64,
+    pub(super) length: usize,
+    pub(super) code: Option<BlockFn>,
+}
+
+// The function pointer refers to code that stays mapped until the owning
+// generation is retired, which happens only after the cache dropped it.
+unsafe impl Send for Compiled {}
+
+/// Compiles hot blocks on background threads, so code generation never
+/// stalls guest execution. Blocks keep running in the interpreter until their
+/// native code arrives.
+pub(super) struct Compiler {
+    requests: Option<std::sync::mpsc::Sender<Request>>,
+    results: std::sync::mpsc::Receiver<Compiled>,
+    /// The current generation, shared so workers skip stale work and release
+    /// code from earlier generations.
+    generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Requests sent whose results have not been received.
+    pub(super) outstanding: usize,
+    workers: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Compiler {
+    pub(super) fn new() -> Option<Self> {
+        use std::sync::{Arc, Mutex, atomic::AtomicU64, mpsc};
+        // Leave cores for the emulation and UI threads.
+        let count = std::thread::available_parallelism()
+            .map_or(1, |cores| cores.get() / 2)
+            .clamp(1, 4);
+        let (requests, inbox) = mpsc::channel::<Request>();
+        let inbox = Arc::new(Mutex::new(inbox));
+        let (outbox, results) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
+        let mut workers = Vec::new();
+        for index in 0..count {
+            // Fail early, on this thread, when native code is unavailable.
+            let jit = [Jit::new(false)?, Jit::new(true)?];
+            let (inbox, outbox, current) =
+                (Arc::clone(&inbox), outbox.clone(), Arc::clone(&generation));
+            let worker = std::thread::Builder::new()
+                .name(format!("stm32-jit-{index}"))
+                .spawn(move || compile_worker(jit, &inbox, &outbox, &current));
+            match worker {
+                Ok(worker) => workers.push(worker),
+                Err(_) if !workers.is_empty() => break,
+                Err(_) => return None,
+            }
+        }
+        Some(Self {
+            requests: Some(requests),
+            results,
+            generation,
+            outstanding: 0,
+            workers,
+        })
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn request(&mut self, request: Request) {
+        if let Some(requests) = &self.requests
+            && requests.send(request).is_ok()
+        {
+            self.outstanding += 1;
+        }
+    }
+
+    pub(super) fn try_result(&mut self) -> Option<Compiled> {
+        let result = self.results.try_recv().ok()?;
+        self.outstanding -= 1;
+        Some(result)
+    }
+
+    /// Start a new generation. The caller must already have dropped every
+    /// function pointer from earlier ones. Results still in flight are
+    /// stale; `outstanding` keeps counting them until they are received.
+    pub(super) fn retire(&mut self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+fn compile_worker(
+    mut jits: [Jit; 2],
+    inbox: &std::sync::Mutex<std::sync::mpsc::Receiver<Request>>,
+    outbox: &std::sync::mpsc::Sender<Compiled>,
+    current: &std::sync::atomic::AtomicU64,
+) {
+    use std::sync::atomic::Ordering;
+    let mut own = current.load(Ordering::Acquire);
+    // The lock is released before compiling, so workers take turns waiting.
+    let next = || inbox.lock().ok()?.recv().ok();
+    while let Some(request) = next() {
+        let now = current.load(Ordering::Acquire);
+        if now != own {
+            // The cache dropped every block of earlier generations before
+            // advancing, and ignores their results.
+            let (Some(fast), Some(optimized)) = (Jit::new(false), Jit::new(true)) else {
+                break;
+            };
+            for old in std::mem::replace(&mut jits, [fast, optimized]) {
+                unsafe { old.free_memory() };
+            }
+            own = now;
+        }
+        let code = if request.generation == own {
+            jits[usize::from(request.optimize)].compile(request.pc, &request.entries)
+        } else {
+            None
+        };
+        let compiled = Compiled {
+            generation: request.generation,
+            optimized: request.optimize,
+            slot: request.slot,
+            pc: request.pc,
+            version: request.version,
+            length: request.entries.len(),
+            code,
+        };
+        if outbox.send(compiled).is_err() {
+            break;
+        }
+    }
+    // SAFETY: the channel closes only when the cache is dropped, so nothing
+    // can call this code any more.
+    for jit in jits {
+        unsafe { jit.free_memory() };
+    }
+}
+
+impl Drop for Compiler {
+    fn drop(&mut self) {
+        // Closing the channel ends the workers, which free their code.
+        self.requests = None;
+        for worker in self.workers.drain(..) {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -192,6 +385,13 @@ fn native(first: u16, instruction: Option<Instruction>) -> bool {
         }
         Some(Stack { .. } | Multiple { .. } | WideMultiple { .. }) => true,
         Some(Transfer { reg, .. } | WideTransfer { reg, .. }) => reg != 15,
+        Some(DualTransfer {
+            reg,
+            second,
+            base,
+            writeback,
+            ..
+        }) => reg != 15 && second != 15 && !(writeback && base == 15),
         Some(
             Address { dst, .. }
             | Adjust { dst, .. }
@@ -220,11 +420,18 @@ fn pure(first: u16, instruction: Option<Instruction>) -> bool {
                     | Branch { .. }
                     | CompareBranch { .. }
                     | Exchange { .. }
+                    | DualTransfer { .. }
                     | Stack { .. }
                     | Multiple { .. }
                     | WideMultiple { .. }
             )
         )
+}
+
+/// Registers in a transfer list, lowest first, as they map to ascending
+/// addresses.
+fn register_list(registers: u16) -> Vec<usize> {
+    (0..16).filter(|&reg| registers & (1 << reg) != 0).collect()
 }
 
 /// `Cpu::step`'s IT state after one instruction.
@@ -238,26 +445,29 @@ fn advance_it(it: u8) -> u8 {
 
 /// Whether an IT instruction at `index` can run natively: every instruction
 /// it covers in this block is pure, except a final plain branch.
-fn native_it(entries: &[super::Entry], index: usize, state: u8) -> bool {
+fn native_it(entries: &[Entry], index: usize, state: u8) -> bool {
     let covered = 4 - (state & 0xf).trailing_zeros() as usize;
     let end = (index + 1 + covered).min(entries.len());
-    entries[index + 1..end].iter().enumerate().all(|(offset, entry)| {
-        pure(entry.first, entry.instruction)
-            || (native(entry.first, entry.instruction)
-                && matches!(
-                    entry.instruction,
-                    Some(Instruction::Transfer { .. } | Instruction::WideTransfer { .. })
-                ))
-            || (offset + 1 == covered
-                && matches!(
-                    entry.instruction,
-                    Some(Instruction::Branch {
-                        condition: None,
-                        link: false,
-                        ..
-                    })
-                ))
-    })
+    entries[index + 1..end]
+        .iter()
+        .enumerate()
+        .all(|(offset, entry)| {
+            pure(entry.first, entry.instruction)
+                || (native(entry.first, entry.instruction)
+                    && matches!(
+                        entry.instruction,
+                        Some(Instruction::Transfer { .. } | Instruction::WideTransfer { .. })
+                    ))
+                || (offset + 1 == covered
+                    && matches!(
+                        entry.instruction,
+                        Some(Instruction::Branch {
+                            condition: None,
+                            link: false,
+                            ..
+                        })
+                    ))
+        })
 }
 
 const REGISTERS: i32 = offset_of!(Cpu, registers) as i32;
@@ -275,6 +485,10 @@ fn width_bytes(width: Width) -> i64 {
 /// Generates one block. Guest registers and xPSR are cached in SSA values and
 /// written back at exits and before the interpreter helper. The main path is
 /// straight-line; every exit branches off to its own returning block.
+/// Variable slot holding xPSR; slots 0 to 14 hold core registers, with 13 the
+/// banked SP. PC is never cached.
+const XPSR_SLOT: usize = 15;
+
 struct Gen<'a> {
     b: FunctionBuilder<'a>,
     pointer: Type,
@@ -290,16 +504,28 @@ struct Gen<'a> {
     pending: i64,
     /// Instructions processed so far.
     count: u32,
-    /// Cached registers; index 13 is the banked SP.
-    regs: [Option<Value>; 16],
-    dirty: u16,
-    xpsr: Option<Value>,
-    xpsr_dirty: bool,
+    /// Registers and xPSR as SSA variables. Every slot the block touches is
+    /// loaded on entry and after each interpreter call, so all of them hold
+    /// the core's current value wherever they are read.
+    vars: [Variable; 16],
+    /// Slots read or written anywhere in the block.
+    touched: u16,
+    /// Slots written so far; the shared exits store all of them.
+    written: u16,
+    /// Blocks that load every touched slot and jump to their continuation.
+    /// They are filled last, once `touched` is complete.
+    reloads: Vec<(cranelift_codegen::ir::Block, cranelift_codegen::ir::Block)>,
+    /// Shared exit taking (PC, count, clock ticks, IT state).
+    exit: Option<cranelift_codegen::ir::Block>,
+    /// Shared interpreter replay taking (PC, entry index, left, count, ticks).
+    replay: Option<cranelift_codegen::ir::Block>,
     /// The IT state the interpreter would hold before the next instruction.
     it: u8,
     /// While emitting an IT-covered instruction: its condition, and the IT
     /// state to restore if it faults.
     guard: Option<(Value, u8)>,
+    /// Slot values before the guarded instruction first wrote them.
+    guarded: [Option<Value>; 16],
 }
 
 impl<'a> Gen<'a> {
@@ -309,11 +535,18 @@ impl<'a> Gen<'a> {
         b.switch_to_block(entry);
         let params = b.block_params(entry).to_vec();
         let (cpu, run) = (params[0], params[1]);
-        let sp = b.ins().load(pointer, flags(), run, offset_of!(Run, sp) as i32);
+        let sp = b
+            .ins()
+            .load(pointer, flags(), run, offset_of!(Run, sp) as i32);
         let cycles = b
             .ins()
             .load(pointer, flags(), run, offset_of!(Run, cycles) as i32);
         let [step, load, store, multiple] = helpers.map(|signature| b.import_signature(signature));
+        let vars = std::array::from_fn(|_| b.declare_var(I32));
+        let preload = b.create_block();
+        let body = b.create_block();
+        b.ins().jump(preload, &[]);
+        b.switch_to_block(body);
         Self {
             b,
             pointer,
@@ -327,20 +560,23 @@ impl<'a> Gen<'a> {
             multiple,
             pending: 0,
             count: 0,
-            regs: [None; 16],
-            dirty: 0,
-            xpsr: None,
-            xpsr_dirty: false,
+            vars,
+            touched: 0,
+            written: 0,
+            reloads: vec![(preload, body)],
+            exit: None,
+            replay: None,
             it: 0,
             guard: None,
+            guarded: [None; 16],
         }
     }
 
-    fn block(mut self, block: &Block, config: TargetFrontendConfig) {
-        let total = block.entries.len() as u32;
-        let mut end = block.pc;
+    fn block(mut self, pc: u32, entries: &[Entry], config: TargetFrontendConfig) {
+        let total = entries.len() as u32;
+        let mut end = pc;
         let mut open = true;
-        for (index, entry) in block.entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate() {
             let (pc, next) = (entry.pc, entry.next);
             let left = total - index as u32 - 1;
             open = match entry.instruction {
@@ -348,9 +584,7 @@ impl<'a> Gen<'a> {
                     self.conditional(entry, index as u32, pc, next, left);
                     true
                 }
-                Some(Instruction::It(state))
-                    if native_it(&block.entries, index, state) =>
-                {
+                Some(Instruction::It(state)) if native_it(entries, index, state) => {
                     self.it = state;
                     self.retire();
                     true
@@ -369,8 +603,9 @@ impl<'a> Gen<'a> {
             end = next;
         }
         if open {
-            self.leave(Some(end), self.count);
+            self.leave(end, self.count);
         }
+        self.finish_shared_blocks();
         self.b.seal_all_blocks();
         self.b.finalize(config);
     }
@@ -381,23 +616,99 @@ impl<'a> Gen<'a> {
         self.b.ins().iconst(I32, i64::from(value as i32))
     }
 
-    /// Store cached registers and flags that changed.
+    /// Where slot `index` lives in the core: (base, offset).
+    fn home(&self, index: usize) -> (Value, i32) {
+        match index {
+            13 => (self.sp, 0),
+            XPSR_SLOT => (self.cpu, XPSR),
+            _ => (self.cpu, REGISTERS + index as i32 * 4),
+        }
+    }
+
+    /// Store every slot written so far. Slots unchanged on the current path
+    /// still hold the core's value, so storing them is harmless.
     fn spill(&mut self) {
         for index in 0..16 {
-            if self.dirty & (1 << index) != 0 {
-                let value = self.regs[index].unwrap();
-                if index == 13 {
-                    self.b.ins().store(flags(), value, self.sp, 0);
-                } else {
-                    self.b
-                        .ins()
-                        .store(flags(), value, self.cpu, REGISTERS + index as i32 * 4);
-                }
+            if self.written & (1 << index) != 0 {
+                let value = self.b.use_var(self.vars[index]);
+                let (base, offset) = self.home(index);
+                self.b.ins().store(flags(), value, base, offset);
             }
         }
-        if self.xpsr_dirty {
-            let value = self.xpsr.unwrap();
-            self.b.ins().store(flags(), value, self.cpu, XPSR);
+    }
+
+    /// Arguments for the shared exit.
+    fn exit_args(
+        &mut self,
+        pc: Value,
+        count: u32,
+        ticks: i64,
+    ) -> [cranelift_codegen::ir::BlockArg; 4] {
+        let count = self.i32(count);
+        let ticks = self.b.ins().iconst(I64, ticks);
+        let it = self.i32(u32::from(self.it));
+        [pc.into(), count.into(), ticks.into(), it.into()]
+    }
+
+    fn exit_block(&mut self) -> cranelift_codegen::ir::Block {
+        *self.exit.get_or_insert_with(|| {
+            let block = self.b.create_block();
+            for ty in [I32, I32, I64, I32] {
+                self.b.append_block_param(block, ty);
+            }
+            block
+        })
+    }
+
+    /// Fill the shared exit, replay and reload blocks now that the touched
+    /// and written slots are known.
+    fn finish_shared_blocks(&mut self) {
+        if let Some(exit) = self.exit {
+            self.b.switch_to_block(exit);
+            let params = self.b.block_params(exit).to_vec();
+            self.spill();
+            let now = self.b.ins().load(I64, flags(), self.cycles, 0);
+            let now = self.b.ins().iadd(now, params[2]);
+            self.b.ins().store(flags(), now, self.cycles, 0);
+            self.b
+                .ins()
+                .store(flags(), params[0], self.cpu, REGISTERS + 15 * 4);
+            // Native code never runs with the core inside an IT block, and
+            // only exits change it, so storing zero here is a no-op.
+            let it = self
+                .b
+                .ins()
+                .ireduce(cranelift_codegen::ir::types::I8, params[3]);
+            self.b.ins().store(flags(), it, self.cpu, IT);
+            self.b.ins().return_(&[params[1]]);
+        }
+        if let Some(replay) = self.replay {
+            self.b.switch_to_block(replay);
+            let params = self.b.block_params(replay).to_vec();
+            self.spill();
+            let now = self.b.ins().load(I64, flags(), self.cycles, 0);
+            let now = self.b.ins().iadd(now, params[4]);
+            self.b.ins().store(flags(), now, self.cycles, 0);
+            self.b
+                .ins()
+                .store(flags(), params[0], self.cpu, REGISTERS + 15 * 4);
+            self.call(
+                self.step,
+                jit_step as *const () as i64,
+                &[self.cpu, self.run, params[1], params[2]],
+            );
+            self.b.ins().return_(&[params[3]]);
+        }
+        for (reload, next) in std::mem::take(&mut self.reloads) {
+            self.b.switch_to_block(reload);
+            for index in 0..16 {
+                if self.touched & (1 << index) != 0 {
+                    let (base, offset) = self.home(index);
+                    let value = self.b.ins().load(I32, flags(), base, offset);
+                    self.b.def_var(self.vars[index], value);
+                }
+            }
+            self.b.ins().jump(next, &[]);
         }
     }
 
@@ -437,44 +748,33 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Charge pending ticks for a bus call on a path that rejoins the main
-    /// path, which still holds them as pending. Returns what to back out.
-    fn charge_for_call(&mut self) -> i64 {
-        self.advance_clock(self.pending);
-        self.pending
-    }
-
-    /// Write back state, optionally set PC, and return `count`.
-    fn leave(&mut self, pc: Option<u32>, count: u32) {
-        let pc = pc.map(|pc| self.i32(pc));
+    /// Write back state, set PC, and return `count`.
+    fn leave(&mut self, pc: u32, count: u32) {
+        let pc = self.i32(pc);
         self.leave_at(pc, count);
     }
 
-    fn leave_at(&mut self, pc: Option<Value>, count: u32) {
-        self.spill();
-        self.flush_clock();
-        if let Some(pc) = pc {
-            self.b.ins().store(flags(), pc, self.cpu, REGISTERS + 15 * 4);
-        }
-        if self.it != 0 {
-            let it = self.b.ins().iconst(cranelift_codegen::ir::types::I8, i64::from(self.it));
-            self.b.ins().store(flags(), it, self.cpu, IT);
-        }
-        let count = self.i32(count);
-        self.b.ins().return_(&[count]);
+    /// Jump to the shared exit, which writes back state, sets PC and
+    /// returns `count`.
+    fn leave_at(&mut self, pc: Value, count: u32) {
+        self.exit_to(pc, count, self.pending);
     }
 
-    /// Leave when `condition` holds, retiring `extra` more instructions on
-    /// the way out; then continue on the main path.
-    fn leave_if(&mut self, condition: Value, pc: Option<u32>, count: u32, extra: i64) {
-        let exit = self.b.create_block();
+    /// Jump to the shared exit, advancing the clock by `ticks`.
+    fn exit_to(&mut self, pc: Value, count: u32, ticks: i64) {
+        let args = self.exit_args(pc, count, ticks);
+        let exit = self.exit_block();
+        self.b.ins().jump(exit, &args);
+    }
+
+    /// Leave at `pc` when `condition` holds, retiring `extra` more
+    /// instructions on the way out; then continue on the main path.
+    fn leave_if(&mut self, condition: Value, pc: u32, count: u32, extra: i64) {
+        let pc = self.i32(pc);
+        let args = self.exit_args(pc, count, self.pending + extra);
+        let exit = self.exit_block();
         let stay = self.b.create_block();
-        self.b.ins().brif(condition, exit, &[], stay, &[]);
-        self.b.switch_to_block(exit);
-        let pending = self.pending;
-        self.pending += extra;
-        self.leave(pc, count);
-        self.pending = pending;
+        self.b.ins().brif(condition, exit, &args, stay, &[]);
         self.b.switch_to_block(stay);
     }
 
@@ -506,31 +806,38 @@ impl<'a> Gen<'a> {
             jit_step as *const () as i64,
             &[self.cpu, self.run, index, left],
         );
-        self.regs = [None; 16];
-        self.dirty = 0;
-        self.xpsr = None;
-        self.xpsr_dirty = false;
         self.count += 1;
+        // The interpreter already wrote back state, set PC and retired the
+        // instruction, so leaving only returns the count. Continuing reloads
+        // every slot the block uses.
         let done = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
-        // The interpreter already set PC and retired the instruction.
-        self.leave_if(done, None, self.count, 0);
+        let leave = self.b.create_block();
+        let reload = self.b.create_block();
+        let next = self.b.create_block();
+        self.b.ins().brif(done, leave, &[], reload, &[]);
+        self.b.switch_to_block(leave);
+        let count = self.i32(self.count);
+        self.b.ins().return_(&[count]);
+        self.reloads.push((reload, next));
+        self.b.switch_to_block(next);
     }
 
     // ---- Registers and flags ----
 
     fn register(&mut self, index: usize) -> Value {
-        if let Some(value) = self.regs[index] {
-            return value;
+        self.touched |= 1 << index;
+        self.b.use_var(self.vars[index])
+    }
+
+    /// Define slot `index`, remembering its old value inside a guarded
+    /// instruction.
+    fn define(&mut self, index: usize, value: Value) {
+        if self.guard.is_some() && self.guarded[index].is_none() {
+            self.guarded[index] = Some(self.register(index));
         }
-        let value = if index == 13 {
-            self.b.ins().load(I32, flags(), self.sp, 0)
-        } else {
-            self.b
-                .ins()
-                .load(I32, flags(), self.cpu, REGISTERS + index as i32 * 4)
-        };
-        self.regs[index] = Some(value);
-        value
+        self.touched |= 1 << index;
+        self.written |= 1 << index;
+        self.b.def_var(self.vars[index], value);
     }
 
     /// `Cpu::operand_register`.
@@ -561,22 +868,15 @@ impl<'a> Gen<'a> {
         } else {
             value
         };
-        self.regs[index] = Some(value);
-        self.dirty |= 1 << index;
+        self.define(index, value);
     }
 
     fn xpsr(&mut self) -> Value {
-        if let Some(value) = self.xpsr {
-            return value;
-        }
-        let value = self.b.ins().load(I32, flags(), self.cpu, XPSR);
-        self.xpsr = Some(value);
-        value
+        self.register(XPSR_SLOT)
     }
 
     fn set_xpsr(&mut self, value: Value) {
-        self.xpsr = Some(value);
-        self.xpsr_dirty = true;
+        self.define(XPSR_SLOT, value);
     }
 
     /// One xPSR bit as 0 or 1.
@@ -712,10 +1012,19 @@ impl<'a> Gen<'a> {
     }
 
     /// `shift` with a count known only at run time (0 to 255).
-    fn shift_dynamic(&mut self, op: Alu, value: Value, count: Value, carry: Value) -> (Value, Value) {
+    fn shift_dynamic(
+        &mut self,
+        op: Alu,
+        value: Value,
+        count: Value,
+        carry: Value,
+    ) -> (Value, Value) {
         let zero = self.i32(0);
         let below_32 = self.b.ins().icmp_imm_s(IntCC::UnsignedLessThan, count, 32);
-        let above_32 = self.b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, count, 32);
+        let above_32 = self
+            .b
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedGreaterThan, count, 32);
         let low_bit = |g: &mut Self, amount: Value| {
             let amount = g.b.ins().band_imm_s(amount, 31);
             let shifted = g.b.ins().ushr(value, amount);
@@ -784,7 +1093,14 @@ impl<'a> Gen<'a> {
     // ---- Instructions ----
 
     /// Emit one instruction. Returns false when the block always ends here.
-    fn native(&mut self, instruction: Instruction, index: u32, pc: u32, next: u32, left: u32) -> bool {
+    fn native(
+        &mut self,
+        instruction: Instruction,
+        index: u32,
+        pc: u32,
+        next: u32,
+        left: u32,
+    ) -> bool {
         use Instruction::*;
         match instruction {
             Alu {
@@ -850,7 +1166,11 @@ impl<'a> Gen<'a> {
                 displacement,
             } => {
                 let value = self.raw(reg, next);
-                let cc = if nonzero { IntCC::NotEqual } else { IntCC::Equal };
+                let cc = if nonzero {
+                    IntCC::NotEqual
+                } else {
+                    IntCC::Equal
+                };
                 let taken = self.b.ins().icmp_imm_s(cc, value, 0);
                 let target = pc.wrapping_add(4).wrapping_add(displacement);
                 return self.branch(Some(taken), false, target, next);
@@ -920,7 +1240,10 @@ impl<'a> Gen<'a> {
                 let by_zero = self.b.ins().icmp_imm_s(IntCC::Equal, right, 0);
                 let result = if signed {
                     // Avoid the host trap for MIN / -1, which wraps to MIN.
-                    let min = self.b.ins().icmp_imm_s(IntCC::Equal, left, i64::from(i32::MIN));
+                    let min = self
+                        .b
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, left, i64::from(i32::MIN));
                     let minus_one = self.b.ins().icmp_imm_s(IntCC::Equal, right, -1);
                     let overflow = self.b.ins().band(min, minus_one);
                     let unsafe_divisor = self.b.ins().bor(by_zero, overflow);
@@ -946,9 +1269,15 @@ impl<'a> Gen<'a> {
                 let left = self.raw(lhs, next);
                 let right = self.raw(rhs, next);
                 let (left, right) = if signed {
-                    (self.b.ins().sextend(I64, left), self.b.ins().sextend(I64, right))
+                    (
+                        self.b.ins().sextend(I64, left),
+                        self.b.ins().sextend(I64, right),
+                    )
                 } else {
-                    (self.b.ins().uextend(I64, left), self.b.ins().uextend(I64, right))
+                    (
+                        self.b.ins().uextend(I64, left),
+                        self.b.ins().uextend(I64, right),
+                    )
                 };
                 let mut output = self.b.ins().imul(left, right);
                 if accumulate {
@@ -1007,7 +1336,10 @@ impl<'a> Gen<'a> {
                         self.raw(src, next)
                     };
                     let target = self.raw(dst, next);
-                    let kept = self.b.ins().band_imm_s(target, i64::from(!(mask << lsb) as i32));
+                    let kept = self
+                        .b
+                        .ins()
+                        .band_imm_s(target, i64::from(!(mask << lsb) as i32));
                     let field = self.b.ins().band_imm_s(source, i64::from(mask as i32));
                     let field = self.b.ins().ishl_imm_s(field, i64::from(lsb));
                     self.b.ins().bor(kept, field)
@@ -1037,15 +1369,24 @@ impl<'a> Gen<'a> {
                     self.write(14, lr);
                 }
                 self.add_pending(1);
-                self.leave_at(Some(target), self.count + 1);
+                self.leave_at(target, self.count + 1);
                 return false;
             }
             Stack { registers, pop } => {
                 let sp = self.operand(13, pc);
                 let size = i64::from(registers.count_ones() * 4);
-                let start = if pop { sp } else { self.b.ins().iadd_imm_s(sp, -size) };
-                let end = if pop { self.b.ins().iadd_imm_s(sp, size) } else { start };
-                return self.multiple(registers, start, pop, Some((13, end)), index, pc, next, left);
+                let start = if pop {
+                    sp
+                } else {
+                    self.b.ins().iadd_imm_s(sp, -size)
+                };
+                let end = if pop {
+                    self.b.ins().iadd_imm_s(sp, size)
+                } else {
+                    start
+                };
+                let list = register_list(registers);
+                return self.multiple(&list, start, pop, Some((13, end)), index, pc, next, left);
             }
             Multiple {
                 registers,
@@ -1060,7 +1401,32 @@ impl<'a> Gen<'a> {
                         .iadd_imm_s(address, i64::from(registers.count_ones() * 4));
                     (base, end)
                 });
-                return self.multiple(registers, address, load, writeback, index, pc, next, left);
+                let list = register_list(registers);
+                return self.multiple(&list, address, load, writeback, index, pc, next, left);
+            }
+            DualTransfer {
+                reg,
+                second,
+                base,
+                offset,
+                load,
+                pre,
+                writeback,
+            } => {
+                let start = self.base(base, pc);
+                let end = self.b.ins().iadd_imm_s(start, i64::from(offset as i32));
+                let address = if pre { end } else { start };
+                let writeback = writeback.then_some((base, end));
+                return self.multiple(
+                    &[reg, second],
+                    address,
+                    load,
+                    writeback,
+                    index,
+                    pc,
+                    next,
+                    left,
+                );
             }
             WideMultiple {
                 registers,
@@ -1084,7 +1450,8 @@ impl<'a> Gen<'a> {
                     };
                     (base, end)
                 });
-                return self.multiple(registers, address, load, writeback, index, pc, next, left);
+                let list = register_list(registers);
+                return self.multiple(&list, address, load, writeback, index, pc, next, left);
             }
             _ => unreachable!("`native` admits only the instructions above"),
         }
@@ -1094,7 +1461,7 @@ impl<'a> Gen<'a> {
 
     /// An instruction covered by an IT block: it runs only when the block's
     /// condition holds, and retires either way.
-    fn conditional(&mut self, entry: &super::Entry, index: u32, pc: u32, next: u32, left: u32) {
+    fn conditional(&mut self, entry: &Entry, index: u32, pc: u32, next: u32, left: u32) {
         let condition = self.condition(self.it >> 4);
         let in_it = self.it;
         self.it = advance_it(in_it);
@@ -1111,37 +1478,25 @@ impl<'a> Gen<'a> {
         {
             *flags = false;
         }
-        let (regs, dirty, xpsr) = (self.regs, self.dirty, self.xpsr);
+        self.guarded = [None; 16];
         self.guard = Some((condition, in_it));
         self.native(instruction, index, pc, next, left);
         self.guard = None;
-        for (register, &cached) in regs.iter().enumerate() {
-            if self.dirty & (1 << register) != 0 && self.regs[register] != cached {
-                let after = self.regs[register].unwrap();
-                let before = match cached {
-                    Some(value) => value,
-                    None => {
-                        // Not dirty before, so memory still holds the old value.
-                        debug_assert!(dirty & (1 << register) == 0);
-                        self.regs[register] = None;
-                        self.register(register)
-                    }
-                };
-                self.regs[register] = Some(self.b.ins().select(condition, after, before));
+        for slot in 0..16 {
+            if let Some(before) = self.guarded[slot].take() {
+                let after = self.b.use_var(self.vars[slot]);
+                let value = self.b.ins().select(condition, after, before);
+                self.b.def_var(self.vars[slot], value);
             }
-        }
-        if self.xpsr_dirty && self.xpsr != xpsr {
-            let before = xpsr.expect("the condition read xPSR");
-            let after = self.xpsr.unwrap();
-            self.xpsr = Some(self.b.ins().select(condition, after, before));
         }
     }
 
-    /// Push, pop, LDM and STM through one bus helper.
+    /// Push, pop, LDM, STM, LDRD and STRD through one bus helper. `list`
+    /// gives the register for each word in address order.
     #[allow(clippy::too_many_arguments)]
     fn multiple(
         &mut self,
-        registers: u16,
+        list: &[usize],
         start: Value,
         load: bool,
         writeback: Option<(usize, Value)>,
@@ -1151,22 +1506,20 @@ impl<'a> Gen<'a> {
         left: u32,
     ) -> bool {
         use cranelift_codegen::ir::{StackSlotData, StackSlotKind};
-        let list: Vec<usize> = (0..16).filter(|&reg| registers & (1 << reg) != 0).collect();
-        let slot = self.b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            64,
-            2,
-        ));
+        let slot =
+            self.b
+                .create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 64, 2));
         if !load {
             for (word, &register) in list.iter().enumerate() {
                 let value = self.raw(register, next);
-                self.b.ins().stack_store(self.pointer, value, slot, word as i32 * 4);
+                self.b
+                    .ins()
+                    .stack_store(self.pointer, value, slot, word as i32 * 4);
             }
         }
         let words = list.len() as u32;
         let slow = self.b.create_block();
         let merge = self.b.create_block();
-        let status = self.b.append_block_param(merge, I32);
         {
             // Aligned, within one cached RAM page: copy words directly.
             let host = self.tlb_lookup(start, !load);
@@ -1191,47 +1544,95 @@ impl<'a> Gen<'a> {
             for word in 0..words as i32 {
                 if load {
                     let value = self.b.ins().load(I32, memory, host, word * 4);
-                    self.b.ins().stack_store(self.pointer, value, slot, word * 4);
+                    self.b
+                        .ins()
+                        .stack_store(self.pointer, value, slot, word * 4);
                 } else {
                     let value = self.b.ins().stack_load(self.pointer, I32, slot, word * 4);
                     self.b.ins().store(memory, value, host, word * 4);
                 }
             }
-            let one = self.i32(1);
-            self.b.ins().jump(merge, &[one.into()]);
+            self.b.ins().jump(merge, &[]);
         }
+        // Slow path: the helper reports continue (1), stop after this
+        // instruction (0) or a fault that leaves it unexecuted.
         self.b.switch_to_block(slow);
-        let charged = self.charge_for_call();
         let buffer = self.b.ins().stack_addr(self.pointer, slot, 0);
-        let registers_value = self.i32(u32::from(registers));
+        let words_value = self.i32(words);
         let load_value = self.i32(u32::from(load));
         let left_value = self.i32(left);
-        let slow_status = self.call(
+        let pending = self.b.ins().iconst(I64, self.pending);
+        let status = self.call(
             self.multiple,
             jit_multiple as *const () as i64,
-            &[self.run, start, buffer, registers_value, load_value, left_value],
+            &[
+                self.run,
+                start,
+                buffer,
+                words_value,
+                load_value,
+                left_value,
+                pending,
+            ],
         );
-        self.advance_clock(-charged);
-        self.b.ins().jump(merge, &[slow_status.into()]);
-        self.b.switch_to_block(merge);
+        let returns = load && list.last() == Some(&15);
+        let check = self.b.create_block();
+        let proceed = self.b.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        self.b.ins().brif(proceed, merge, &[], check, &[]);
+        self.b.switch_to_block(check);
         let fault = self
             .b
             .ins()
             .icmp_imm_s(IntCC::Equal, status, i64::from(FAULT as i32));
-        self.leave_if(fault, Some(pc), self.count + 1, 0);
-        let mut target = None;
+        if returns {
+            // The block leaves at the loaded PC anyway.
+            self.leave_if(fault, pc, self.count + 1, 0);
+            self.b.ins().jump(merge, &[]);
+        } else {
+            self.leave_if(fault, pc, self.count + 1, 0);
+            // Stop after the instruction.
+            self.finish_multiple(list, slot, load, writeback, false);
+            let next = self.i32(next);
+            self.exit_to(next, self.count + 1, self.pending + 1);
+        }
+        self.b.switch_to_block(merge);
+        if returns {
+            let value =
+                self.b
+                    .ins()
+                    .stack_load(self.pointer, I32, slot, (list.len() as i32 - 1) * 4);
+            // Exception returns and ARM-state targets replay through the
+            // interpreter, which re-reads the (stack) words.
+            let target = self.jump_target(value, index, pc, left);
+            self.finish_multiple(list, slot, load, writeback, true);
+            self.add_pending(1);
+            self.leave_at(target, self.count + 1);
+            return false;
+        }
+        self.finish_multiple(list, slot, load, writeback, true);
+        self.retire();
+        true
+    }
+
+    /// Write loaded words and the base after a transfer. Off the main path
+    /// (`main` false), the writes skip IT guard bookkeeping: the transfer
+    /// only ran because its condition held.
+    fn finish_multiple(
+        &mut self,
+        list: &[usize],
+        slot: cranelift_codegen::ir::StackSlot,
+        load: bool,
+        writeback: Option<(usize, Value)>,
+        main: bool,
+    ) {
+        let guard = if main { self.guard } else { self.guard.take() };
         if load {
-            let values: Vec<Value> = (0..list.len())
-                .map(|word| self.b.ins().stack_load(self.pointer, I32, slot, word as i32 * 4))
-                .collect();
-            if list.last() == Some(&15) {
-                // Exception returns and ARM-state targets replay through the
-                // interpreter, which re-reads the (stack) words.
-                let value = *values.last().unwrap();
-                target = Some(self.jump_target(value, index, pc, left));
-            }
-            for (&register, &value) in list.iter().zip(&values) {
+            for (word, &register) in list.iter().enumerate() {
                 if register != 15 {
+                    let value = self
+                        .b
+                        .ins()
+                        .stack_load(self.pointer, I32, slot, word as i32 * 4);
                     self.write(register, value);
                 }
             }
@@ -1239,17 +1640,8 @@ impl<'a> Gen<'a> {
         if let Some((base, end)) = writeback {
             self.write(base, end);
         }
-        if let Some(target) = target {
-            self.add_pending(1);
-            self.leave_at(Some(target), self.count + 1);
-            return false;
-        }
-        self.retire();
-        let done = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
-        self.leave_if(done, Some(next), self.count, 0);
-        true
+        self.guard = guard;
     }
-
     /// A Thumb branch target loaded or read at run time. Exception returns
     /// and ARM-state targets replay the instruction through the interpreter,
     /// before anything here is written back.
@@ -1266,26 +1658,33 @@ impl<'a> Gen<'a> {
         let handler = self.b.ins().icmp_imm_s(IntCC::NotEqual, active, 0);
         let special = self.b.ins().band(high, handler);
         let slow = self.b.ins().bor(even, special);
-        let replay = self.b.create_block();
-        let fast = self.b.create_block();
-        self.b.ins().brif(slow, replay, &[], fast, &[]);
-        self.b.switch_to_block(replay);
-        self.spill();
-        // This path returns; the main path keeps its pending ticks.
-        self.advance_clock(self.pending);
+        // The replay path returns; the main path keeps its pending ticks.
+        let replay = *self.replay.get_or_insert_with(|| {
+            let block = self.b.create_block();
+            for ty in [I32, I32, I32, I32, I64] {
+                self.b.append_block_param(block, ty);
+            }
+            block
+        });
         let pc_value = self.i32(pc);
-        self.b
-            .ins()
-            .store(flags(), pc_value, self.cpu, REGISTERS + 15 * 4);
         let index = self.i32(index);
         let left = self.i32(left);
-        self.call(
-            self.step,
-            jit_step as *const () as i64,
-            &[self.cpu, self.run, index, left],
-        );
         let count = self.i32(self.count + 1);
-        self.b.ins().return_(&[count]);
+        let ticks = self.b.ins().iconst(I64, self.pending);
+        let fast = self.b.create_block();
+        self.b.ins().brif(
+            slow,
+            replay,
+            &[
+                pc_value.into(),
+                index.into(),
+                left.into(),
+                count.into(),
+                ticks.into(),
+            ],
+            fast,
+            &[],
+        );
         self.b.switch_to_block(fast);
         self.b.ins().band_imm_s(value, !1)
     }
@@ -1303,7 +1702,7 @@ impl<'a> Gen<'a> {
         match taken {
             Some(taken) => {
                 // Taken: retire and leave at the target. Otherwise continue.
-                self.leave_if(taken, Some(target), self.count + 1, 1);
+                self.leave_if(taken, target, self.count + 1, 1);
                 self.retire();
                 true
             }
@@ -1313,7 +1712,7 @@ impl<'a> Gen<'a> {
                     self.write(14, value);
                 }
                 self.add_pending(1);
-                self.leave(Some(target), self.count + 1);
+                self.leave(target, self.count + 1);
                 false
             }
         }
@@ -1336,17 +1735,15 @@ impl<'a> Gen<'a> {
         let store_value = (!load).then(|| self.operand(reg, pc));
         let slow = self.b.create_block();
         let merge = self.b.create_block();
-        let status = self.b.append_block_param(merge, I32);
         let merged_value = self.b.append_block_param(merge, I32);
         let zero = self.i32(0);
-        let one = self.i32(1);
         if let Some((condition, _)) = self.guard {
             // A failed IT condition skips the access; `conditional` keeps the
             // old register values.
             let run = self.b.create_block();
             self.b
                 .ins()
-                .brif(condition, run, &[], merge, &[one.into(), zero.into()]);
+                .brif(condition, run, &[], merge, &[zero.into()]);
             self.b.switch_to_block(run);
         }
         {
@@ -1354,10 +1751,11 @@ impl<'a> Gen<'a> {
             let (tag, host, page) = self.tlb_lookup(address, !load);
             let within = self.b.ins().band_imm_s(address, 0xfff);
             let same = self.b.ins().icmp(IntCC::Equal, tag, page);
-            let fits = self
-                .b
-                .ins()
-                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, within, i64::from(4096 - size));
+            let fits = self.b.ins().icmp_imm_s(
+                IntCC::UnsignedLessThanOrEqual,
+                within,
+                i64::from(4096 - size),
+            );
             let hit = self.b.ins().band(same, fits);
             let fast = self.b.create_block();
             self.b.ins().brif(hit, fast, &[], slow, &[]);
@@ -1379,53 +1777,83 @@ impl<'a> Gen<'a> {
                     Width::Word => self.b.ins().load(I32, memory, host, 0),
                 }
             };
-            self.b.ins().jump(merge, &[one.into(), value.into()]);
+            self.b.ins().jump(merge, &[value.into()]);
         }
-        // Devices may read the clock, so it is current during the call; the
-        // pending ticks are backed out again so both paths merge alike. The
-        // bus never sees core registers, so the register cache stays valid.
+        // Slow path through the bus. The helper keeps the clock current
+        // during the call. It reports continue (1), stop after this
+        // instruction (0), or a fault that leaves the instruction unexecuted
+        // at its own address. The bus never sees core registers, so the
+        // register variables stay valid.
         self.b.switch_to_block(slow);
-        let charged = self.charge_for_call();
         let width_value = self.b.ins().iconst(I32, width_bytes(width));
-        let left = self.i32(left);
-        let (slow_status, slow_value) = if let Some(value) = store_value {
+        let left_value = self.i32(left);
+        let pending = self.b.ins().iconst(I64, self.pending);
+        let (status, slow_value) = if let Some(value) = store_value {
             let status = self.call(
                 self.store,
                 jit_store as *const () as i64,
-                &[self.run, address, width_value, value, left],
+                &[self.run, address, width_value, value, left_value, pending],
             );
             (status, zero)
         } else {
             let packed = self.call(
                 self.load,
                 jit_load as *const () as i64,
-                &[self.run, address, width_value, left],
+                &[self.run, address, width_value, left_value, pending],
             );
             let high = self.b.ins().ushr_imm_s(packed, 32);
             let status = self.b.ins().ireduce(I32, high);
             (status, self.b.ins().ireduce(I32, packed))
         };
-        self.advance_clock(-charged);
-        self.b.ins().jump(merge, &[slow_status.into(), slow_value.into()]);
-        self.b.switch_to_block(merge);
-        let value = load.then_some(merged_value);
-        // A fault leaves the instruction unexecuted at its own address.
+        let check = self.b.create_block();
+        let proceed = self.b.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        self.b
+            .ins()
+            .brif(proceed, merge, &[slow_value.into()], check, &[]);
+        self.b.switch_to_block(check);
         let fault = self
             .b
             .ins()
             .icmp_imm_s(IntCC::Equal, status, i64::from(FAULT as i32));
         let after = self.it;
         self.it = self.guard.map_or(after, |(_, before)| before);
-        self.leave_if(fault, Some(pc), self.count + 1, 0);
+        self.leave_if(fault, pc, self.count + 1, 0);
         self.it = after;
+        // Stop after the instruction; it ran, so its condition held.
+        let guard = self.guard.take();
+        self.finish_access(reg, load.then_some(slow_value), width, signed, writeback);
+        self.guard = guard;
+        let next_value = self.i32(next);
+        self.exit_to(next_value, self.count + 1, self.pending + 1);
+        self.b.switch_to_block(merge);
+        self.finish_access(reg, load.then_some(merged_value), width, signed, writeback);
+        self.retire();
+        true
+    }
+
+    /// Write a loaded value and the base register after a transfer.
+    fn finish_access(
+        &mut self,
+        reg: usize,
+        value: Option<Value>,
+        width: Width,
+        signed: bool,
+        writeback: Option<(usize, Value)>,
+    ) {
         if let Some(value) = value {
             let value = match (signed, width) {
                 (true, Width::Byte) => {
-                    let byte = self.b.ins().ireduce(cranelift_codegen::ir::types::I8, value);
+                    let byte = self
+                        .b
+                        .ins()
+                        .ireduce(cranelift_codegen::ir::types::I8, value);
                     self.b.ins().sextend(I32, byte)
                 }
                 (true, Width::Half) => {
-                    let half = self.b.ins().ireduce(cranelift_codegen::ir::types::I16, value);
+                    let half = self
+                        .b
+                        .ins()
+                        .ireduce(cranelift_codegen::ir::types::I16, value);
                     self.b.ins().sextend(I32, half)
                 }
                 _ => value,
@@ -1435,12 +1863,7 @@ impl<'a> Gen<'a> {
         if let Some((base, end)) = writeback {
             self.write(base, end);
         }
-        self.retire();
-        let done = self.b.ins().icmp_imm_s(IntCC::Equal, status, 0);
-        self.leave_if(done, Some(next), self.count, 0);
-        true
     }
-
     fn alu(&mut self, op: Alu, dst: usize, lhs: usize, rhs: Operand, set: bool, pc: u32) {
         use Alu::*;
         let left = self.operand(lhs, pc);
@@ -1596,10 +2019,17 @@ unsafe extern "C" fn jit_step(cpu: *mut Cpu, run: *mut Run, index: u32, left: u3
 
 /// Returns the value, with the status (1 continue, 0 leave, or `FAULT`) in
 /// the high word.
-unsafe extern "C" fn jit_load(run: *mut Run, address: u32, width: u32, left: u32) -> u64 {
+unsafe extern "C" fn jit_load(
+    run: *mut Run,
+    address: u32,
+    width: u32,
+    left: u32,
+    pending: u64,
+) -> u64 {
     // SAFETY: the block's caller passes live, exclusive pointers.
     let run = unsafe { &mut *run };
     let bus = unsafe { &mut *run.bus };
+    let _clock = Charge::new(run.cycles, pending);
     match bus.read(address, Width::from_bytes(width)) {
         Ok(value) => {
             unsafe { &mut *run.tlb }.fill(bus, address, false);
@@ -1612,11 +2042,39 @@ unsafe extern "C" fn jit_load(run: *mut Run, address: u32, width: u32, left: u32
     }
 }
 
+/// Advances the board clock by the block's pending ticks for the duration
+/// of a bus call, so devices see the current time, and backs them out
+/// again: the generated code still holds them as pending.
+struct Charge(*mut u64, u64);
+
+impl Charge {
+    fn new(cycles: *mut u64, pending: u64) -> Self {
+        // SAFETY: `Run::cycles` is live for the whole block.
+        unsafe { *cycles = (*cycles).wrapping_add(pending) };
+        Self(cycles, pending)
+    }
+}
+
+impl Drop for Charge {
+    fn drop(&mut self) {
+        // SAFETY: as in `new`.
+        unsafe { *self.0 = (*self.0).wrapping_sub(self.1) };
+    }
+}
+
 /// Returns 1 to continue, 0 to leave, or `FAULT`.
-unsafe extern "C" fn jit_store(run: *mut Run, address: u32, width: u32, value: u32, left: u32) -> u32 {
+unsafe extern "C" fn jit_store(
+    run: *mut Run,
+    address: u32,
+    width: u32,
+    value: u32,
+    left: u32,
+    pending: u64,
+) -> u32 {
     // SAFETY: the block's caller passes live, exclusive pointers.
     let run = unsafe { &mut *run };
     let (bus, block) = unsafe { (&mut *run.bus, &*run.block) };
+    let _clock = Charge::new(run.cycles, pending);
     match bus.write(address, Width::from_bytes(width), value) {
         Ok(()) => {
             unsafe { &mut *run.tlb }.fill(bus, address, true);
@@ -1631,21 +2089,23 @@ unsafe extern "C" fn jit_store(run: *mut Run, address: u32, width: u32, value: u
     }
 }
 
-/// Transfer `registers` words at `start` to or from `buffer`, like
+/// Transfer `count` words at `start` to or from `buffer`, like
 /// `Cpu::transfer_multiple`. Returns 1 to continue, 0 to leave, or `FAULT`.
 unsafe extern "C" fn jit_multiple(
     run: *mut Run,
     start: u32,
     buffer: *mut u32,
-    registers: u32,
+    count: u32,
     load: u32,
     left: u32,
+    pending: u64,
 ) -> u32 {
     // SAFETY: the block's caller passes live, exclusive pointers, and the
     // buffer holds 16 words.
     let run = unsafe { &mut *run };
     let (bus, block) = unsafe { (&mut *run.bus, &*run.block) };
-    let words = unsafe { std::slice::from_raw_parts_mut(buffer, registers.count_ones() as usize) };
+    let _clock = Charge::new(run.cycles, pending);
+    let words = unsafe { std::slice::from_raw_parts_mut(buffer, count.min(16) as usize) };
     let address = |word: usize| start.wrapping_add(word as u32 * 4);
     let result = (|| {
         if !start.is_multiple_of(4) {
@@ -1683,7 +2143,7 @@ unsafe extern "C" fn jit_multiple(
 
 #[cfg(test)]
 mod tests {
-    use super::{native, Instruction};
+    use super::{Instruction, native};
     use crate::{
         cpu::decode,
         engine::Engine,
@@ -1734,20 +2194,40 @@ mod tests {
                 _ => native(first, instruction),
             };
             if admissible {
-                return if wide { vec![first, second] } else { vec![first] };
+                return if wide {
+                    vec![first, second]
+                } else {
+                    vec![first]
+                };
             }
         }
     }
 
     fn wide_move(top: bool, register: u16, value: u16) -> [u16; 2] {
         let first = if top { 0xf2c0 } else { 0xf240 } | ((value >> 11) & 1) << 10 | value >> 12;
-        [first, ((value >> 8) & 7) << 12 | register << 8 | (value & 0xff)]
+        [
+            first,
+            ((value >> 8) & 7) << 12 | register << 8 | (value & 0xff),
+        ]
     }
 
     /// Registers start as AXI SRAM addresses, then a random body loops.
-    fn program(rng: &mut Rng) -> Vec<u8> {
+    /// Random straight-line code in a loop. With `interrupts`, SysTick fires
+    /// every few dozen cycles into a handler that returns at once, so
+    /// interrupt checks come due inside native blocks.
+    fn program_with(rng: &mut Rng, interrupts: bool) -> Vec<u8> {
         let base = Profile::stm32h725vet6().firmware_base;
         let mut code: Vec<u16> = Vec::new();
+        if interrupts {
+            let reload = 8 + (rng.next() % 72) as u16;
+            code.extend(wide_move(false, 0, 0xe010));
+            code.extend(wide_move(true, 0, 0xe000)); // r0 = SYST_CSR
+            code.extend(wide_move(false, 1, reload));
+            code.push(0x6041); // str r1, [r0, #4] (reload)
+            code.push(0x6081); // str r1, [r0, #8] (clear current)
+            code.extend(wide_move(false, 1, 7));
+            code.push(0x6001); // str r1, [r0] (enable, interrupt, core clock)
+        }
         for register in (0..13).chain([14]) {
             let value = 0x2400_0000 + ((rng.next() as u32 % 0x1_0000) & !3);
             code.extend(wide_move(false, register, value as u16));
@@ -1755,6 +2235,30 @@ mod tests {
         }
         let start = code.len();
         for _ in 0..1 + rng.next() % 24 {
+            if interrupts && rng.next().is_multiple_of(5) {
+                // Device accesses always take the slow path. Pending PendSV
+                // makes an interrupt due during the access, so the block
+                // must stop right after it.
+                if rng.next().is_multiple_of(2) {
+                    code.extend(wide_move(false, 7, 0xe018));
+                    code.extend(wide_move(true, 7, 0xe000)); // r7 = SYST_CVR
+                    match rng.next() % 3 {
+                        0 => code.push(0x683e),             // ldr r6, [r7]
+                        1 => code.push(0xcf60),             // ldmia r7!, {r5, r6}
+                        _ => code.extend([0xe9d7, 0x5600]), // ldrd r5, r6, [r7]
+                    }
+                } else {
+                    code.extend(wide_move(false, 7, 0xed04));
+                    code.extend(wide_move(true, 7, 0xe000)); // r7 = ICSR
+                    code.extend(wide_move(false, 6, 0));
+                    code.extend(wide_move(true, 6, 0x1000)); // PENDSVSET
+                    match rng.next() % 2 {
+                        0 => code.extend([0xf847, 0x6b04]), // str r6, [r7], #4
+                        _ => code.push(0xc740),             // stmia r7!, {r6}
+                    }
+                }
+                continue;
+            }
             match rng.next() % 8 {
                 // b<cond> or cbz/cbnz over the next 16-bit instruction.
                 0 => code.push(0xd000 | ((rng.next() % 14) as u16) << 8),
@@ -1783,9 +2287,20 @@ mod tests {
                 code.extend([0xb500, 0xbd00]); // push {lr}; pop {pc}
             }
         }
+        let handler = base + 0x40 + 2 * code.len() as u32;
+        // Count interrupts in RAM; the exception frame restores r0 and r1.
+        code.extend(wide_move(false, 0, INTERRUPT_COUNT as u16));
+        code.extend(wide_move(true, 0, (INTERRUPT_COUNT >> 16) as u16));
+        code.extend([0x6801, 0x3101, 0x6001]); // ldr r1, [r0]; adds r1, #1; str r1, [r0]
+        code.push(0x4770); // bx lr
         let mut image = vec![0; 0x40];
         image[..4].copy_from_slice(&0x2401_8000u32.to_le_bytes());
         image[4..8].copy_from_slice(&(base + 0x41).to_le_bytes());
+        if interrupts {
+            // PendSV and SysTick share the counting handler.
+            image[0x38..0x3c].copy_from_slice(&(handler | 1).to_le_bytes());
+            image[0x3c..0x40].copy_from_slice(&(handler | 1).to_le_bytes());
+        }
         image.extend(code.iter().flat_map(|word| word.to_le_bytes()));
         image
     }
@@ -1816,11 +2331,27 @@ mod tests {
 
     #[test]
     fn native_blocks_match_the_interpreter_on_random_code() {
-        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
-        for round in 0..2_000 {
-            let image = program(&mut rng);
+        compare_random_programs(0x9e37_79b9_7f4a_7c15, 2_000, false);
+    }
+
+    #[test]
+    fn native_blocks_match_the_interpreter_when_interrupts_arrive() {
+        compare_random_programs(0x2545_f491_4f6c_dd1d, 600, true);
+    }
+
+    /// Where the random programs' SysTick handler counts interrupts.
+    const INTERRUPT_COUNT: u32 = 0x2401_4000;
+
+    fn compare_random_programs(seed: u64, rounds: u32, interrupts: bool) {
+        let mut rng = Rng(seed);
+        let mut interrupted = 0;
+        for round in 0..rounds {
+            let image = program_with(&mut rng, interrupts);
             let (native_state, native_values) = run(&image, false);
             let (reference_state, reference_values) = run(&image, true);
+            let count = (INTERRUPT_COUNT - 0x2400_0000) as usize / 4;
+            interrupted +=
+                usize::from(reference_values[reference_values.len() - 0x6000 + count] > 0);
             assert_eq!(native_state, reference_state, "round {round}");
             if let Some(index) = (0..native_values.len())
                 .find(|&index| native_values[index] != reference_values[index])
@@ -1830,6 +2361,12 @@ mod tests {
                     native_values[index], reference_values[index]
                 );
             }
+        }
+        if interrupts {
+            assert!(
+                interrupted * 2 > rounds as usize,
+                "{interrupted} of {rounds} rounds interrupted"
+            );
         }
     }
 }
