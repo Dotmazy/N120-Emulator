@@ -279,15 +279,22 @@ fn append_filters(bus: &Dbus, iter: &mut MessageIter, filters: &str) -> Result<(
                     let mut fields = filters.split_terminator('\0');
                     while let (Some(label), Some(glob)) = (fields.next(), fields.next()) {
                         let label = CString::new(label).map_err(|_| NO_PORTAL)?;
-                        let glob = CString::new(if glob == "*.*" { "*" } else { glob })
+                        // Windows-style filters separate several globs with ';'.
+                        let globs = glob
+                            .split(';')
+                            .map(|glob| CString::new(if glob == "*.*" { "*" } else { glob }))
+                            .collect::<Result<Vec<_>, _>>()
                             .map_err(|_| NO_PORTAL)?;
                         bus.container(array, b'r', None, |filter| {
                             bus.append(filter, b's', &label.as_ptr())?;
                             bus.container(filter, b'a', Some(c"(us)"), |patterns| {
-                                bus.container(patterns, b'r', None, |pattern| {
-                                    bus.append(pattern, b'u', &0_u32)?; // Glob filter.
-                                    bus.append(pattern, b's', &glob.as_ptr())
-                                })
+                                for glob in &globs {
+                                    bus.container(patterns, b'r', None, |pattern| {
+                                        bus.append(pattern, b'u', &0_u32)?; // Glob filter.
+                                        bus.append(pattern, b's', &glob.as_ptr())
+                                    })?;
+                                }
+                                Ok(())
                             })
                         })?;
                     }
