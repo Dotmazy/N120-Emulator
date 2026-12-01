@@ -1631,11 +1631,37 @@ fn configured_backlight_led_pwm_and_battery_are_visible_to_the_frontend() {
     assert_eq!(calc.backlight_fraction(), 1.0);
     assert_eq!(calc.exam_led(), [0.25, 0.0, 0.0]);
     let read_adc = |calc: &Calculator| calc.read_memory(0x4002_2040, Width::Word).unwrap();
+    assert_eq!(read_adc(&calc), 0); // channel 0 is not the battery
+    let bus = calc.engine.bus_mut();
+    bus.write(0x4002_2030, Width::Word, 9 << 6).unwrap(); // SQR1: channel 9 (PB0)
     let original = read_adc(&calc);
     calc.set_battery_percent(100);
     assert!(read_adc(&calc) > original);
     calc.set_battery_percent(0);
     assert!(read_adc(&calc) < original);
+}
+
+#[test]
+fn battery_adc_keeps_set_only_control_bits_across_conversions() {
+    let mut calc = Calculator::boot(&firmware(&[0xbe00], &[])).unwrap();
+    calc.set_battery_percent(100);
+    let bus = calc.engine.bus_mut();
+    let (isr, cr, sqr1, dr) = (0x4002_2000, 0x4002_2008, 0x4002_2030, 0x4002_2040);
+    bus.write(cr, Width::Word, 1 << 28).unwrap(); // ADVREGEN
+    bus.write(sqr1, Width::Word, 9 << 6).unwrap(); // channel 9, the battery
+    bus.write(cr, Width::Word, (1 << 28) | 1).unwrap(); // ADEN
+    for _ in 0..3 {
+        // Register helpers clear the set-only bits before setting ADSTART.
+        bus.write(isr, Width::Word, 0x1c).unwrap();
+        let control = bus.read(cr, Width::Word).unwrap() & 0x7fff_ffc0;
+        bus.write(cr, Width::Word, control | 4).unwrap();
+        assert_eq!(bus.read(cr, Width::Word).unwrap() & 5, 1); // enabled, idle
+        assert_eq!(bus.read(isr, Width::Word).unwrap() & 4, 4); // EOC
+        // 4.205 V (100%) through the 2:1 divider against 2.5 V, 16 bits.
+        assert_eq!(bus.read(dr, Width::Word).unwrap(), 55_120);
+    }
+    bus.write(cr, Width::Word, (1 << 28) | 2).unwrap(); // ADDIS
+    assert_eq!(bus.read(cr, Width::Word).unwrap() & 3, 0);
 }
 
 #[test]

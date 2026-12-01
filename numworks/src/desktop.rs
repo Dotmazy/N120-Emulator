@@ -1815,6 +1815,11 @@ impl Desktop {
                 {
                     calc.set_battery_percent(battery);
                 }
+                ui.label(format!(
+                    "Battery {:.2} V{}",
+                    calc.battery_voltage(),
+                    if calc.charger_active() { ", charging" } else { "" }
+                ));
             }
             if self.tool_panel == ToolPanel::Connections {
                 ui.group(|ui| {
