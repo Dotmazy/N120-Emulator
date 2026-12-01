@@ -32,7 +32,7 @@ use windows as host;
 const READY_ENV: &str = "N120_UPDATE_READY";
 const SKIP_ENV: &str = "N120_UPDATE_SKIP_STARTUP";
 const SOURCE: &str =
-    "https://raw.githubusercontent.com/Dotmazy/N120-Emulator/rust-emulator-autoupdate";
+    "https://raw.githubusercontent.com/Dotmazy/N120-Emulator/refs/heads/rust-emulator-autoupdate";
 #[cfg(target_os = "linux")]
 const CANDIDATE: &str = "candidate";
 #[cfg(target_os = "windows")]
@@ -673,6 +673,31 @@ mod tests {
         assert!(select_manifest(b"invalid metadata", &installed).is_err());
         assert!(select_manifest(response("1.0.0", "../evil").as_bytes(), &installed).is_err());
         assert!(select_manifest(response("1.0.0", "https:evil").as_bytes(), &installed).is_err());
+    }
+
+    #[test]
+    fn published_manifest_uses_the_running_platform_and_semver_order() {
+        let manifest = br#"{
+            "latest": "0.0.2",
+            "window": "numwork-emulator_windows.exe",
+            "linux_x86_64": "numwork-emulator_x86_64",
+            "linux_aarm64": "numwork-emulator_aarm64"
+        }"#;
+        assert!(
+            select_manifest(manifest, &Version::new(0, 1, 0))
+                .unwrap()
+                .is_none()
+        );
+        let offer = select_manifest(manifest, &Version::new(0, 0, 1))
+            .unwrap()
+            .unwrap();
+        let expected = match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", _) => "numwork-emulator_windows.exe",
+            ("linux", "x86_64") => "numwork-emulator_x86_64",
+            ("linux", "aarch64") => "numwork-emulator_aarm64",
+            _ => unreachable!(),
+        };
+        assert_eq!(offer.asset, expected);
     }
 
     #[test]

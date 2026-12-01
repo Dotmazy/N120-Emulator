@@ -1208,6 +1208,7 @@ impl Desktop {
     }
 
     fn draw_library(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
         let background = if ui.visuals().dark_mode {
             Color32::from_rgb(17, 22, 30)
         } else {
@@ -1220,6 +1221,13 @@ impl Desktop {
             .show(ui, |ui| {
                 self.draw_library_content(ui);
             });
+        ui.painter().text(
+            rect.left_bottom() + Vec2::new(30.0, -12.0),
+            egui::Align2::LEFT_BOTTOM,
+            format!("Version {}", env!("CARGO_PKG_VERSION")),
+            egui::FontId::proportional(12.0),
+            ui.visuals().weak_text_color(),
+        );
     }
 
     fn draw_library_content(&mut self, ui: &mut egui::Ui) {
