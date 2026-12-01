@@ -1135,7 +1135,10 @@ fn delay_loops_fast_forward_while_running_but_single_step_exactly() {
     let code = [0x20c8, 0x3801, 0xd1fd, 0x2101, 0xe7fe];
     let profile = Profile::stm32h725vet6();
     let boot = |engine: &mut Engine| {
-        engine.bus_mut().map_cortex_system(profile.cpu, FLASH).unwrap();
+        engine
+            .bus_mut()
+            .map_cortex_system(profile.cpu, FLASH)
+            .unwrap();
     };
     let firmware = image(FLASH, 0x2405_0000, &code);
 
@@ -1203,7 +1206,10 @@ fn mpu_violation_takes_a_precise_mem_manage_fault() {
     code.extend([0x680a, 0xbe01]); // ldr r2, [r1]; bkpt #1
     let load = FLASH + 0x44 + 2 * (code.len() as u32 - 2);
     let engine = mpu_engine(&code, 1 << 16, 3 << 24);
-    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(4))));
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(4))
+    ));
     let bus = engine.bus();
     let read = |address| bus.read(address, Width::Word).unwrap();
     assert_eq!(read(0xe000_ed28), 0x82); // MMARVALID | DACCVIOL
@@ -1220,15 +1226,24 @@ fn disabled_mem_manage_escalates_and_privileged_code_uses_the_default_map() {
     code.extend(R1_PROTECTED);
     code.extend([0x600a, 0xbe01]); // str r2, [r1]; bkpt #1
     let engine = mpu_engine(&code, 0, 3 << 24);
-    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(3))));
-    assert_eq!(engine.bus().read(0xe000_ed2c, Width::Word).unwrap(), 1 << 30);
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(3))
+    ));
+    assert_eq!(
+        engine.bus().read(0xe000_ed2c, Width::Word).unwrap(),
+        1 << 30
+    );
 
     // Privileged: the protected page is allowed, and so is unmapped-by-MPU
     // SRAM4 through PRIVDEFENA.
     let mut code = R1_PROTECTED.to_vec();
     code.extend([0x600a, 0xf241, 0x0100, 0xf6c3, 0x0100, 0x600a, 0xbe01]);
     let engine = mpu_engine(&code, 1 << 16, 3 << 24);
-    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(1))));
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(1))
+    ));
 }
 
 #[test]
@@ -1237,7 +1252,10 @@ fn fetching_from_execute_never_memory_is_an_instruction_access_violation() {
     let mut code = vec![0xf240, 0x0101, 0xf2c2, 0x4100]; // r1 = 0x2400_0001
     code.extend([0x4708, 0xbe01]); // bx r1
     let engine = mpu_engine(&code, 1 << 16, (1 << 28) | (3 << 24));
-    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(4))));
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(4))
+    ));
     let read = |address| engine.bus().read(address, Width::Word).unwrap();
     assert_eq!(read(0xe000_ed28), 1); // IACCVIOL, no fault address
     assert_eq!(read(engine.cpu().msp() + 24), 0x2400_0000);

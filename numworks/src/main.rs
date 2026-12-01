@@ -54,11 +54,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         if args.next().is_some() {
             return Err("usage: numworks --usbip-serve INTERNAL.bin EXTERNAL.bin [PORT]".into());
         }
-        let images = Firmware {
-            internal: read_image(Path::new(&internal), 512 * 1024)?,
+        let mut images = Firmware {
             slot_a: read_image(Path::new(&external), 8 * 1024 * 1024)?,
             ..Firmware::default()
         };
+        read_internal(Path::new(&internal), &mut images)?;
         let mut calc = Calculator::boot(&images)?;
         let mut server = usb_ip::UsbIp::start(port)?;
         calc.set_speed(0);
@@ -91,23 +91,31 @@ fn main() -> Result<(), Box<dyn Error>> {
     if usb_probe || first.as_deref().is_some_and(|arg| arg == "--probe") {
         let internal = args
             .next()
-            .ok_or("usage: numworks --probe INTERNAL.bin [EXTERNAL.bin]")?;
-        let external = args.next();
-        let limit = args
-            .next()
+            .ok_or("usage: numworks --probe INTERNAL.bin|FIRMWARE.dfu [EXTERNAL.bin|-]")?;
+        let mut external = args.next();
+        let mut limit = args.next();
+        if args.next().is_some() {
+            return Err(
+                "usage: numworks --probe INTERNAL.bin|FIRMWARE.dfu [EXTERNAL.bin|-] [INSTRUCTIONS]"
+                    .into(),
+            );
+        }
+        // A DfuSe file usually supplies the external Flash, so allow omitting
+        // it: a lone number that names no file is the instruction limit.
+        if limit.is_none()
+            && external.as_ref().is_some_and(|value| {
+                value.to_string_lossy().parse::<u64>().is_ok() && !Path::new(value).exists()
+            })
+        {
+            limit = external.take();
+        }
+        let limit = limit
             .map(|value| value.to_string_lossy().parse())
             .transpose()?
             .unwrap_or(5_000_000);
-        if args.next().is_some() {
-            return Err(
-                "usage: numworks --probe INTERNAL.bin [EXTERNAL.bin] [INSTRUCTIONS]".into(),
-            );
-        }
-        let mut images = Firmware {
-            internal: read_image(Path::new(&internal), 512 * 1024)?,
-            ..Default::default()
-        };
-        if let Some(external) = external {
+        let mut images = Firmware::default();
+        read_internal(Path::new(&internal), &mut images)?;
+        if let Some(external) = external.filter(|path| path != "-") {
             images.slot_a = read_image(Path::new(&external), 8 * 1024 * 1024)?;
         }
         let mut calc = Calculator::boot(&images)?;
@@ -163,7 +171,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let external = args.next().map(std::path::PathBuf::from);
         if args.next().is_some() {
-            return Err("usage: numworks [INTERNAL.bin [EXTERNAL.bin]]".into());
+            return Err("usage: numworks [INTERNAL.bin|FIRMWARE.dfu [EXTERNAL.bin]]".into());
         }
         desktop::open(first.map(std::path::PathBuf::from), external, false)
     }
@@ -234,6 +242,27 @@ fn probe_control(calc: &mut Calculator, setup: [u8; 8]) -> Result<Vec<u8>, Box<d
             ).into());
         }
     }
+}
+
+/// Read the internal Flash source. A DfuSe file, recognised by its signature,
+/// becomes the firmware's DfuSe overlay; any other file is the 512 KiB image.
+fn read_internal(path: &Path, images: &mut Firmware) -> Result<(), Box<dyn Error>> {
+    let data = read_image(path, 16 * 1024 * 1024)?;
+    if data.starts_with(b"DfuSe") {
+        images.internal = Vec::new();
+        images.dfuse = data;
+    } else if data.len() > 512 * 1024 {
+        return Err(format!(
+            "{} must be between 1 and {} bytes",
+            path.display(),
+            512 * 1024
+        )
+        .into());
+    } else {
+        images.internal = data;
+        images.dfuse = Vec::new();
+    }
+    Ok(())
 }
 
 fn read_image(path: &Path, max: usize) -> Result<Vec<u8>, Box<dyn Error>> {

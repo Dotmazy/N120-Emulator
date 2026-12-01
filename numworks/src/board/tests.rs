@@ -1665,3 +1665,94 @@ fn backlight_pulse_continues_after_restoring_the_session() {
     calc.hardware_reset(BootMode::Normal).unwrap();
     assert_eq!(calc.backlight_fraction(), 0.0);
 }
+
+#[test]
+fn dfuse_source_boots_without_an_internal_image_and_keeps_unaddressed_external_bytes() {
+    let program = firmware(&[0x2025, 0xbe00], &[]).internal; // MOVS R0, #37; BKPT.
+    let dfu = crate::dfuse::fixture(&[
+        &[(FLASH_BASE, &program)],
+        &[
+            (flash::BASE + 1, &[0xbb]),
+            (flash::BASE + flash::SLOT_SIZE as u32 + 2, &[0xcc]),
+        ],
+    ]);
+    let images = Firmware {
+        slot_a: vec![0x11, 0x22, 0x33],
+        slot_b: vec![0x44, 0x55, 0x66],
+        dfuse: dfu,
+        ..Firmware::default()
+    };
+    let mut calc = Calculator::boot(&images).unwrap();
+    for (offset, value) in [(0, 0x11), (1, 0xbb), (2, 0x33), (3, 0xff)] {
+        assert_eq!(
+            calc.read_memory(flash::BASE + offset, Width::Byte).unwrap(),
+            value
+        );
+    }
+    let slot_b = flash::BASE + flash::SLOT_SIZE as u32;
+    for (offset, value) in [(0, 0x44), (1, 0x55), (2, 0xcc)] {
+        assert_eq!(
+            calc.read_memory(slot_b + offset, Width::Byte).unwrap(),
+            value
+        );
+    }
+    assert_eq!(
+        calc.read_memory(FLASH_BASE + program.len() as u32, Width::Word)
+            .unwrap(),
+        u32::MAX
+    );
+    calc.set_speed(0);
+    calc.run(Some(2)).unwrap();
+    while calc.tick().is_some() {}
+    assert_eq!(calc.engine.cpu().registers()[0], 37);
+    let restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    assert_eq!(
+        restored.read_memory(flash::BASE + 1, Width::Byte).unwrap(),
+        0xbb
+    );
+}
+
+#[test]
+fn dfuse_source_applies_after_the_sector3_dump_and_over_an_internal_image() {
+    let mut images = firmware(&[0x2001, 0xbe00], &[]);
+    images.sector3 = vec![0xff; SECTOR3_SIZE];
+    images.sector3[0x1fa00..0x1fa04].copy_from_slice(&(!425u32).to_le_bytes());
+    images.sector3[0x1fc00..0x1fc08].copy_from_slice(&[9; 8]);
+    images.dfuse = crate::dfuse::fixture(&[&[
+        (FLASH_BASE + 8, &[0x2a, 0x20]),
+        (PCB_REVISION + 0x1fe, &[1, 2, 3, 4]),
+    ]]);
+    let calc = Calculator::boot(&images).unwrap();
+    assert_eq!(
+        calc.read_memory(FLASH_BASE + 8, Width::Half).unwrap(),
+        0x202a
+    );
+    assert_eq!(
+        calc.read_memory(PCB_REVISION + 0x1fc, Width::Word).unwrap(),
+        0x0201_ffff
+    );
+    assert_eq!(
+        calc.read_memory(PCB_REVISION + 0x200, Width::Word).unwrap(),
+        0x0909_0403
+    );
+    assert_eq!(calc.pcb_revision(), Some(425));
+    assert_eq!(calc.keyboard_revision(), KeyboardRevision::Revised);
+}
+
+#[test]
+fn dfuse_source_rejects_missing_vectors_and_invalid_elements() {
+    for elements in [
+        &[(0x0807_fc00u32, &[1u8, 2][..])][..],
+        &[(FLASH_BASE, &[0u8; 8][..]), (0x2400_0000, &[1][..])],
+        &[(FLASH_BASE, &[0u8; 8][..]), (FLASH_BASE + 4, &[1][..])],
+    ] {
+        let images = Firmware {
+            dfuse: crate::dfuse::fixture(&[elements]),
+            ..Firmware::default()
+        };
+        assert!(Calculator::boot(&images).is_err());
+    }
+    let mut images = firmware(&[0x2001, 0xbe00], &[]);
+    images.dfuse = vec![0; 32];
+    assert!(Calculator::boot(&images).is_err());
+}
