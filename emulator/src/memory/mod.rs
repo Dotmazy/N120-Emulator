@@ -780,7 +780,9 @@ impl Bus {
 
     /// Whether a system reset is waiting for `take_reset_request`.
     pub(crate) fn reset_pending(&self) -> bool {
-        self.system.as_ref().is_some_and(system::System::reset_pending)
+        self.system
+            .as_ref()
+            .is_some_and(system::System::reset_pending)
     }
 
     pub(crate) fn take_reset_request(&self) -> bool {
@@ -990,6 +992,8 @@ impl Bus {
         }
         self.controlled_storage[index] = Some(storage);
         self.storage[storage].controller = Some(index);
+        // Writes to the region can no longer bypass the controller.
+        self.memory_epoch += 1;
         Ok(())
     }
 
@@ -1092,7 +1096,11 @@ impl Bus {
                 "unaligned peripheral access at {address:#010x}"
             )));
         }
-        let kind = if access == Access::Write { Use::Write } else { Use::Read };
+        let kind = if access == Access::Write {
+            Use::Write
+        } else {
+            Use::Read
+        };
         self.check_mpu(address, width.bytes(), kind)?;
         if self.core.is_some()
             && matches!(mapping.target, Target::Device { .. })
@@ -1212,7 +1220,11 @@ impl Bus {
 
     /// Reload the MPU registers after they may have changed.
     fn refresh_mpu(&mut self) {
-        let mpu = self.system.as_ref().map(system::System::mpu).unwrap_or_default();
+        let mpu = self
+            .system
+            .as_ref()
+            .map(system::System::mpu)
+            .unwrap_or_default();
         if mpu != self.mpu {
             self.mpu = mpu;
             self.mpu_epoch += 1;
@@ -1302,32 +1314,42 @@ impl Bus {
     /// Host memory for the whole 4 KiB guest page at `address`, when plain
     /// storage backs it: allocated, mapped page-aligned, and for writes
     /// writable without a controller and holding no decoded code. Valid
-    /// until `memory_epoch` changes.
-    pub(crate) fn fast_page(&mut self, address: u32, write: bool) -> Option<*mut u8> {
+    /// until `memory_epoch` changes. `Err(true)` means the page cannot
+    /// become direct until then either, `Err(false)` that it may.
+    pub(crate) fn fast_page(&mut self, address: u32, write: bool) -> Result<*mut u8, bool> {
         let page_start = address & !(PAGE_SIZE as u32 - 1);
-        let (index, offset) = self.find_index(page_start, PAGE_SIZE as u64)?;
+        let (index, offset) = self.find_index(page_start, PAGE_SIZE as u64).ok_or(true)?;
         let mapping = &self.mappings[index];
         let access = if write { Access::Write } else { Access::Read };
         let Target::Storage(storage) = mapping.target else {
-            return None;
+            return Err(true);
         };
         if let Some((privileged, negative)) = self.core
             && self.mpu.applies(negative)
         {
             let kind = if write { Use::Write } else { Use::Read };
+            // MPU or core-context changes bump `memory_epoch`.
             if !self.mpu.uniform(page_start) || !self.page_allows(page_start, kind, privileged) {
-                return None;
+                return Err(true);
             }
         }
         let storage = &mut self.storage[storage];
         let page = offset as usize / PAGE_SIZE;
         if mapping.permissions & access as u8 == 0
             || !offset.is_multiple_of(PAGE_SIZE as u32)
-            || (write && (storage.controller.is_some() || storage.code[page] & 1 != 0))
+            || (write && storage.controller.is_some())
         {
-            return None;
+            return Err(true);
         }
-        storage.pages[page].as_mut().map(|data| data.as_mut_ptr())
+        // Decoding code here or a first write allocating the page can
+        // change these without a new epoch.
+        if write && storage.code[page] & 1 != 0 {
+            return Err(false);
+        }
+        storage.pages[page]
+            .as_mut()
+            .map(|data| data.as_mut_ptr())
+            .ok_or(false)
     }
 
     /// Mark the code at `pc` as decoded. Returns its source, current version
@@ -1354,7 +1376,11 @@ impl Bus {
             }
             Target::Device { index, gate: None } => {
                 let revision = self.devices[index].code_revision()?;
-                Some((CodeSource::Device(index), revision, mapping_start..mapping_end))
+                Some((
+                    CodeSource::Device(index),
+                    revision,
+                    mapping_start..mapping_end,
+                ))
             }
             Target::Device { .. } => None,
         }

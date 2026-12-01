@@ -31,8 +31,7 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
             Key::new(index).ok_or_else(|| format!("invalid key index {index}").into())
         })
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-    let images = Firmware {
-        internal: crate::read_image(&internal, 512 * 1024)?,
+    let mut images = Firmware {
         sector3: std::env::var_os("N120_EXERCISE_SECTOR3")
             .map(|path| crate::read_image(Path::new(&path), 128 * 1024))
             .transpose()?
@@ -46,6 +45,7 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
         },
         ..Firmware::default()
     };
+    crate::read_internal(&internal, &mut images)?;
     let mut calc = Calculator::boot(&images)?;
     match std::env::var("N120_EXERCISE_SPEED").as_deref() {
         Ok("unlimited") | Err(std::env::VarError::NotPresent) => calc.set_speed(0),

@@ -691,8 +691,7 @@ struct Desktop {
 impl Desktop {
     fn load(&mut self) {
         let result = (|| {
-            let images = Firmware {
-                internal: optional_image(self.internal.as_deref(), 512 * 1024)?,
+            let mut images = Firmware {
                 sector3: optional_image(self.sector3.as_deref(), 128 * 1024)?,
                 slot_a: optional_image(self.slot_a.as_deref(), 8 * 1024 * 1024)?,
                 slot_b: optional_image(self.slot_b.as_deref(), 4 * 1024 * 1024)?,
@@ -700,7 +699,11 @@ impl Desktop {
                 boot_system_rom: self.boot_rom,
                 lcd_id: self.lcd_id,
                 keyboard_revision: self.keyboard_revision,
+                ..Firmware::default()
             };
+            if let Some(internal) = &self.internal {
+                crate::read_internal(internal, &mut images)?;
+            }
             Calculator::boot(&images)
         })();
         match result {
@@ -1210,7 +1213,8 @@ impl Desktop {
         } else {
             Color32::from_rgb(244, 247, 251)
         };
-        ui.painter().rect_filled(ui.max_rect(), 0, background);
+        ui.painter()
+            .rect_filled(ui.available_rect_before_wrap(), 0, background);
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(30, 20))
             .show(ui, |ui| {
@@ -1615,7 +1619,7 @@ impl Desktop {
         if self.tool_panel == ToolPanel::Project {
             ui.heading("Firmware");
             for (index, (name, path)) in [
-                ("Internal Flash", &mut self.internal),
+                ("Internal Flash / DfuSe", &mut self.internal),
                 ("External Slot A", &mut self.slot_a),
                 ("External Slot B", &mut self.slot_b),
                 ("System ROM", &mut self.rom),
@@ -2277,6 +2281,11 @@ impl Desktop {
     fn show_file_dialog(&mut self, dialog: FileDialog) -> Result<(), Box<dyn Error>> {
         self.with_machine(|app| app.release_inputs());
         let path = match dialog {
+            FileDialog::Firmware(0) => pick_file(
+                false,
+                "Firmware (*.bin;*.dfu)\0*.bin;*.dfu\0Firmware binary (*.bin)\0*.bin\0DfuSe firmware (*.dfu)\0*.dfu\0All files\0*.*\0\0",
+                "bin",
+            ),
             FileDialog::Firmware(_) => select_file(false),
             FileDialog::ImportProject => pick_file(false, SESSION_FILTER, "n120"),
             FileDialog::InstallDfu => pick_file(false, "DfuSe firmware (*.dfu)\0*.dfu\0\0", "dfu"),

@@ -1,6 +1,6 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
 };
 
 use crate::snapshot::{self, SnapshotError};
@@ -32,8 +32,14 @@ pub(crate) struct System {
     state: Arc<Mutex<Registers>>,
     cycle_events: CycleEvents,
     reset_requested: Arc<AtomicBool>,
+    /// `FPU_ENABLED` and `AUTOMATIC_FP_CONTEXT` from CPACR and FPCCR, so
+    /// floating-point instructions need not lock the registers.
+    fp: Arc<AtomicU8>,
     retire_scale: Arc<AtomicU64>,
 }
+
+const FPU_ENABLED: u8 = 1;
+const AUTOMATIC_FP_CONTEXT: u8 = 2;
 
 /// Board ticks per core cycle at equal clocks, in 32.32 fixed point.
 pub(crate) const UNIT_SCALE: u64 = 1 << 32;
@@ -243,15 +249,30 @@ impl System {
         cycles: Arc<AtomicU64>,
         cycle_events: CycleEvents,
     ) -> Self {
-        Self {
+        let system = Self {
             cpu,
             vector_base,
             cycles,
             state: Arc::new(Mutex::new(Registers::new(vector_base))),
             cycle_events,
             reset_requested: Arc::new(AtomicBool::new(false)),
+            fp: Arc::new(AtomicU8::new(0)),
             retire_scale: Arc::new(AtomicU64::new(UNIT_SCALE)),
+        };
+        system.publish_fp(&system.state.lock().unwrap());
+        system
+    }
+
+    /// Mirror the floating-point control bits after `state` changed them.
+    fn publish_fp(&self, state: &Registers) {
+        let mut bits = 0;
+        if state.scb[0x88 / 4] & 0x00f0_0000 == 0x00f0_0000 {
+            bits |= FPU_ENABLED;
         }
+        if state.fpccr & (1 << 31) != 0 {
+            bits |= AUTOMATIC_FP_CONTEXT;
+        }
+        self.fp.store(bits, Ordering::Relaxed);
     }
 
     /// Board ticks per core cycle (32.32 fixed point), following the core
@@ -585,11 +606,11 @@ impl System {
     }
 
     pub(crate) fn fpu_enabled(&self) -> bool {
-        self.state.lock().unwrap().scb[0x88 / 4] & 0x00f0_0000 == 0x00f0_0000
+        self.fp.load(Ordering::Relaxed) & FPU_ENABLED != 0
     }
 
     pub(crate) fn automatic_fp_context(&self) -> bool {
-        self.state.lock().unwrap().fpccr & (1 << 31) != 0
+        self.fp.load(Ordering::Relaxed) & AUTOMATIC_FP_CONTEXT != 0
     }
 
     fn read_word(&self, offset: u32) -> u32 {
@@ -672,6 +693,7 @@ impl Device for System {
         *state = restored;
         self.reset_requested
             .store(state.scb[3] & (1 << 2) != 0, Ordering::Relaxed);
+        self.publish_fp(&state);
         self.update_interrupt_check(&state);
         Ok(())
     }
@@ -782,6 +804,7 @@ impl Device for System {
             }
             _ => {}
         }
+        self.publish_fp(&state);
         self.update_interrupt_check(&state);
     }
 
@@ -790,6 +813,7 @@ impl Device for System {
         let mut state = self.state.lock().unwrap();
         *state = Registers::new(self.vector_base);
         self.reset_requested.store(false, Ordering::Relaxed);
+        self.publish_fp(&state);
         self.update_interrupt_check(&state);
     }
 

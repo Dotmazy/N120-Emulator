@@ -457,14 +457,15 @@ pub(crate) fn serve(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<
     if args.next().is_some() {
         return Err(usage.into());
     }
-    let mut calc = Calculator::boot(&Firmware {
-        internal: crate::read_image(Path::new(&internal), 512 * 1024)?,
+    let mut images = Firmware {
         slot_a: match external {
             Some(path) if path != "-" => crate::read_image(Path::new(&path), 8 * 1024 * 1024)?,
             _ => Vec::new(),
         },
         ..Firmware::default()
-    })?;
+    };
+    crate::read_internal(Path::new(&internal), &mut images)?;
+    let mut calc = Calculator::boot(&images)?;
     calc.set_virtual_speed(1.0)?;
     let mut server = Gdb::start(address)?;
     println!("GDB listening on {}", server.address);

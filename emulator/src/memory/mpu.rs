@@ -31,8 +31,7 @@ impl Mpu {
         self.regions.iter().filter_map(|&[rbar, rasr]| {
             let log = ((rasr >> 1) & 0x1f) + 1;
             // Sizes below 32 bytes are UNPREDICTABLE; treat them as disabled.
-            (rasr & 1 != 0 && log >= 5)
-                .then(|| (u64::from(rbar) & !((1u64 << log) - 1), log, rasr))
+            (rasr & 1 != 0 && log >= 5).then(|| (u64::from(rbar) & !((1u64 << log) - 1), log, rasr))
         })
     }
 

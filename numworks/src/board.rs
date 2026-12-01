@@ -69,7 +69,7 @@ impl BootMode {
 }
 
 /// Raw binaries supplied by the caller. External images and system ROM are optional.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Firmware {
     pub internal: Vec<u8>,
     /// Optional complete sector 3 dump, overlaid at 0x08060000 before boot.
@@ -80,9 +80,60 @@ pub struct Firmware {
     pub boot_system_rom: bool,
     pub lcd_id: Option<u32>,
     pub keyboard_revision: KeyboardRevision,
+    /// Optional DfuSe file applied over the other images, after the sector 3
+    /// dump, when the board boots. It may supply the complete firmware.
+    pub dfuse: Vec<u8>,
 }
 
 impl Firmware {
+    /// Write a DfuSe file's elements into these images, as flashing it onto a
+    /// calculator holding them would. Unaddressed bytes keep their contents or
+    /// stay erased. Validate the whole file before changing any image.
+    pub fn apply_dfuse(&mut self, bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
+        let elements = dfuse_elements(bytes)?;
+        if self.slot_a.len() > flash::CAPACITY
+            || self.slot_b.len() > flash::SLOT_SIZE
+            || (!self.slot_b.is_empty() && self.slot_a.len() > flash::SLOT_SIZE)
+        {
+            return Err("external image is too large or overlaps slot B".into());
+        }
+        if self.internal.len() > FLASH_SIZE {
+            return Err("internal Flash image exceeds 512 KiB".into());
+        }
+        let mut external = std::mem::take(&mut self.slot_a);
+        let slot_b = std::mem::take(&mut self.slot_b);
+        if !slot_b.is_empty() {
+            external.resize(flash::SLOT_SIZE, 0xff);
+            external.extend(slot_b);
+        }
+        let mut written = 0;
+        for (address, data) in elements {
+            let (image, offset) = if address < flash::BASE {
+                let offset = (address - FLASH_BASE) as usize;
+                if self.sector3.len() == SECTOR3_SIZE {
+                    let sector = SECTOR3_BASE as usize..SECTOR3_BASE as usize + SECTOR3_SIZE;
+                    let start = (address as usize).max(sector.start);
+                    let end = (address as usize + data.len()).min(sector.end);
+                    if start < end {
+                        self.sector3[start - sector.start..end - sector.start].copy_from_slice(
+                            &data[start - address as usize..end - address as usize],
+                        );
+                    }
+                }
+                (&mut self.internal, offset)
+            } else {
+                (&mut external, (address - flash::BASE) as usize)
+            };
+            if image.len() < offset + data.len() {
+                image.resize(offset + data.len(), 0xff);
+            }
+            image[offset..offset + data.len()].copy_from_slice(data);
+            written += data.len();
+        }
+        self.slot_a = external;
+        Ok(written)
+    }
+
     pub fn external_mut(&mut self, slot: Slot) -> &mut Vec<u8> {
         match slot {
             Slot::A => &mut self.slot_a,
@@ -189,6 +240,14 @@ impl Calculator {
     }
 
     pub fn boot(firmware: &Firmware) -> Result<Self, Box<dyn Error>> {
+        if !firmware.dfuse.is_empty() {
+            let mut merged = Firmware {
+                dfuse: Vec::new(),
+                ..firmware.clone()
+            };
+            merged.apply_dfuse(&firmware.dfuse)?;
+            return Self::boot(&merged);
+        }
         let lcd_id = firmware.lcd_id.unwrap_or(lcd::DEFAULT_ID);
         if !lcd::IDS.contains(&lcd_id) {
             return Err("unsupported LCD identity".into());
@@ -443,26 +502,7 @@ impl Calculator {
     /// Replace addressed Flash bytes from a DfuSe file. Validate the whole file
     /// before pausing or writing; leave the board paused for a hardware reset.
     pub fn install_dfuse(&mut self, bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
-        let mut elements = crate::dfuse::elements(bytes)?;
-        elements.sort_unstable_by_key(|&(address, _)| address);
-        let mut previous_end = 0;
-        for &(address, data) in &elements {
-            let end = address
-                .checked_add(data.len() as u32)
-                .ok_or("DfuSe address overflow")?;
-            if !(address >= FLASH_BASE && end <= FLASH_BASE + FLASH_SIZE as u32
-                || address >= flash::BASE && end <= flash::BASE + flash::CAPACITY as u32)
-            {
-                return Err(format!(
-                    "DfuSe element at {address:#010x} is outside calculator Flash"
-                )
-                .into());
-            }
-            if address < previous_end {
-                return Err("DfuSe elements overlap".into());
-            }
-            previous_end = end;
-        }
+        let elements = dfuse_elements(bytes)?;
         self.pause();
         let mut written = 0;
         for (address, data) in elements {
@@ -846,6 +886,33 @@ impl Calculator {
     ) -> Result<u32, stm32_emulator::memory::MemoryError> {
         self.engine.bus().read(address, width)
     }
+}
+
+type DfuseElement<'a> = (u32, &'a [u8]);
+
+/// Parse a DfuSe file and return its elements sorted by address, after
+/// checking that each lies inside calculator Flash and none overlap.
+fn dfuse_elements(bytes: &[u8]) -> Result<Vec<DfuseElement<'_>>, Box<dyn Error>> {
+    let mut elements = crate::dfuse::elements(bytes)?;
+    elements.sort_unstable_by_key(|&(address, _)| address);
+    let mut previous_end = 0;
+    for &(address, data) in &elements {
+        let end = address
+            .checked_add(data.len() as u32)
+            .ok_or("DfuSe address overflow")?;
+        if !(address >= FLASH_BASE && end <= FLASH_BASE + FLASH_SIZE as u32
+            || address >= flash::BASE && end <= flash::BASE + flash::CAPACITY as u32)
+        {
+            return Err(
+                format!("DfuSe element at {address:#010x} is outside calculator Flash").into(),
+            );
+        }
+        if address < previous_end {
+            return Err("DfuSe elements overlap".into());
+        }
+        previous_end = end;
+    }
+    Ok(elements)
 }
 
 fn validate_image(base: u32, capacity: usize, image: &[u8]) -> Result<(), Box<dyn Error>> {
