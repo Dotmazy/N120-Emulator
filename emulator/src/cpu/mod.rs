@@ -68,6 +68,8 @@ struct Block {
     entries: Box<[Entry]>,
     runs: u32,
     native: Option<jit::BlockFn>,
+    /// `Bus::mpu_epoch` when fetching was last allowed, per privilege.
+    fetch_checked: [u64; 2],
 }
 
 impl Block {
@@ -106,6 +108,7 @@ impl Block {
             entries: entries.into_boxed_slice(),
             runs: 0,
             native: None,
+            fetch_checked: [u64::MAX; 2],
         })
     }
 }
@@ -381,8 +384,44 @@ impl Cpu {
         debug_points: impl FnOnce(u32) -> (bool, Option<&'a Watchpoints>),
     ) -> Result<StepOutcome, CpuError> {
         let _sample = crate::perf::instruction();
+        self.sync_core(bus);
         let result = self.step_instruction(bus, cache, idle_ticks, debug_points);
-        self.finish_step(bus, result)
+        let result = self.finish_step(bus, result);
+        bus.set_core(None);
+        result
+    }
+
+    /// Tell the bus the context the MPU checks accesses in.
+    fn sync_core(&self, bus: &mut Bus) {
+        let active = self.xpsr & 0x1ff;
+        let privileged = active != 0 || self.control & 1 == 0;
+        let negative_priority = matches!(active, 2 | 3) || self.faultmask() != 0;
+        bus.set_core(Some((privileged, negative_priority)));
+    }
+
+    /// Enter a synchronous fault's handler, escalating to HardFault if that
+    /// fails, and locking up if HardFault fails.
+    fn take_fault(
+        &mut self,
+        bus: &mut Bus,
+        vectors: u32,
+        exception: u16,
+        active: u16,
+    ) -> Result<StepOutcome, CpuError> {
+        match self.enter_exception(bus, vectors, exception) {
+            Ok(()) => {
+                bus.instruction_retired();
+                Ok(StepOutcome::ExceptionTaken)
+            }
+            Err(error) if exception == 3 => Err(self.lock_up(active, error)),
+            Err(_) => match self.enter_exception(bus, vectors, 3) {
+                Ok(()) => {
+                    bus.instruction_retired();
+                    Ok(StepOutcome::ExceptionTaken)
+                }
+                Err(error) => Err(self.lock_up(active, error)),
+            },
+        }
     }
 
     /// Turn faults that the core handles itself into exceptions or lock-up.
@@ -392,6 +431,10 @@ impl Cpu {
         result: Result<StepOutcome, CpuError>,
     ) -> Result<StepOutcome, CpuError> {
         let active = (self.xpsr & 0x1ff) as u16;
+        let mpu_fault = match result {
+            Err(CpuError::Memory(_)) => bus.take_mpu_fault(),
+            _ => None,
+        };
         match result {
             Err(error)
                 if (matches!(active, 2 | 3) || self.faultmask() != 0)
@@ -414,20 +457,22 @@ impl Cpu {
                 };
                 let exception =
                     bus.undefined_instruction_exception(active, self.exception_masks, self.basepri);
-                match self.enter_exception(bus, vectors, exception) {
-                    Ok(()) => {
-                        bus.instruction_retired();
-                        Ok(StepOutcome::ExceptionTaken)
-                    }
-                    Err(error) if exception == 3 => Err(self.lock_up(active, error)),
-                    Err(_) => match self.enter_exception(bus, vectors, 3) {
-                        Ok(()) => {
-                            bus.instruction_retired();
-                            Ok(StepOutcome::ExceptionTaken)
-                        }
-                        Err(error) => Err(self.lock_up(active, error)),
-                    },
-                }
+                self.take_fault(bus, vectors, exception, active)
+            }
+            // An MPU violation is a precise MemManage fault: the instruction
+            // did not run and PC still addresses it.
+            Err(error @ CpuError::Memory(_)) if mpu_fault.is_some() => {
+                let Some(vectors) = bus.vector_base() else {
+                    return Err(error);
+                };
+                let (address, fetch) = mpu_fault.unwrap();
+                let exception = bus.mem_manage_exception(
+                    active,
+                    self.exception_masks,
+                    self.basepri,
+                    (!fetch).then_some(address),
+                );
+                self.take_fault(bus, vectors, exception, active)
             }
             other => other,
         }
@@ -464,6 +509,7 @@ impl Cpu {
         idle_ticks: u64,
     ) -> (Result<StepOutcome, CpuError>, u64) {
         let _sample = crate::perf::instruction();
+        self.sync_core(bus);
         // Chain blocks while each ends normally, so the engine loop runs once
         // per budget rather than once per block.
         let mut retired = 0;
@@ -474,7 +520,9 @@ impl Cpu {
                 || retired + 1 >= budget
                 || bus.reset_pending()
             {
-                return (self.finish_step(bus, result), retired);
+                let result = self.finish_step(bus, result);
+                bus.set_core(None);
+                return (result, retired);
             }
             retired += 1;
         }
@@ -510,6 +558,23 @@ impl Cpu {
             // Uncacheable code still runs, one instruction at a time.
             return (self.fetch_and_execute(bus, None, idle_ticks, |_| (false, None)), 0);
         };
+        // Cached blocks skip fetches, so check the MPU allows fetching them in
+        // this privilege level once per MPU configuration. A refused block
+        // runs as single fetched instructions, which fault exactly.
+        if let Some(privileged) = bus.fetch_context() {
+            let checked = &mut block.fetch_checked[usize::from(privileged)];
+            if *checked != bus.mpu_epoch() {
+                if !block
+                    .entries
+                    .iter()
+                    .all(|entry| bus.may_fetch(entry.pc, entry.next - entry.pc, privileged))
+                {
+                    return (self.fetch_and_execute(bus, None, idle_ticks, |_| (false, None)), 0);
+                }
+                *checked = bus.mpu_epoch();
+            }
+        }
+        let access_epoch = bus.access_epoch();
         block.runs = block.runs.saturating_add(1);
         if block.runs == BlockCache::HOT
             && let Some(jit) = jit
@@ -526,16 +591,20 @@ impl Cpu {
         {
             let mut scratch = 0;
             tlb.sync(bus);
+            let (scale, fraction) = bus.retire_state();
             let cpu: *mut Cpu = self;
             let mut run = jit::Run {
                 // SAFETY: `cpu` is live; the block only uses it through raw pointers.
                 sp: unsafe { (*cpu).stack_pointer() },
                 cycles: bus.cycles_ptr().unwrap_or(&raw mut scratch),
+                scale,
+                fraction,
                 bus,
                 block: &**block,
                 idle_ticks,
                 result: None,
                 tlb: &mut **tlb,
+                access_epoch,
             };
             // SAFETY: the code was compiled from this block, and every pointer
             // in `run` stays valid and unaliased for the call.
@@ -563,6 +632,7 @@ impl Cpu {
                 || self.wait_for_event.is_some()
                 || bus.interrupt_due()
                 || !bus.code_valid(block.source, block.version, false)
+                || bus.access_epoch() != access_epoch
             {
                 return (result, retired as u64);
             }
@@ -754,6 +824,7 @@ impl Cpu {
         let result = self.execute(bus, pc, instruction, unsupported).and_then(|outcome| {
             if self.xpsr & 0x1ff != 0 && is_exception_return(self.pc()) {
                 self.return_from_interrupt(bus)?;
+                self.sync_core(bus);
             }
             Ok(outcome)
         });
@@ -951,6 +1022,7 @@ impl Cpu {
         self.it = 0;
         self.control &= !4;
         bus.ack_exception(number);
+        self.sync_core(bus);
         Ok(())
     }
 
@@ -1495,9 +1567,11 @@ impl Cpu {
                     20 => self.control = value & if self.kind == CpuType::CortexM7 { 7 } else { 2 },
                     _ => return Err(unsupported()),
                 }
+                self.sync_core(bus);
             }
             Instruction::InterruptMask { mask, disabled } => {
                 self.write_exception_masks(u32::from(mask), if disabled { u32::MAX } else { 0 });
+                self.sync_core(bus);
             }
             Instruction::It(state) => {
                 if self.it != 0 {

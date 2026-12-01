@@ -32,7 +32,11 @@ pub(crate) struct System {
     state: Arc<Mutex<Registers>>,
     cycle_events: CycleEvents,
     reset_requested: Arc<AtomicBool>,
+    retire_scale: Arc<AtomicU64>,
 }
+
+/// Board ticks per core cycle at equal clocks, in 32.32 fixed point.
+pub(crate) const UNIT_SCALE: u64 = 1 << 32;
 
 #[derive(Serialize, Deserialize)]
 struct Registers {
@@ -246,7 +250,14 @@ impl System {
             state: Arc::new(Mutex::new(Registers::new(vector_base))),
             cycle_events,
             reset_requested: Arc::new(AtomicBool::new(false)),
+            retire_scale: Arc::new(AtomicU64::new(UNIT_SCALE)),
         }
+    }
+
+    /// Board ticks per core cycle (32.32 fixed point), following the core
+    /// clock the board reports through `set_systick_clock`.
+    pub(crate) fn retire_scale(&self) -> Arc<AtomicU64> {
+        self.retire_scale.clone()
     }
 
     pub(crate) fn reset_pending(&self) -> bool {
@@ -266,6 +277,10 @@ impl System {
         if board_hz == 0 || core_hz == 0 {
             return;
         }
+        self.retire_scale.store(
+            (u64::from(board_hz) << 32).div_ceil(u64::from(core_hz)),
+            Ordering::Relaxed,
+        );
         let mut state = self.state.lock().unwrap();
         let old = state.systick_clock;
         if (old.board_hz == board_hz && old.core_hz == core_hz)
@@ -416,6 +431,15 @@ impl System {
         self.state.lock().unwrap().scb[2] = address;
     }
 
+    /// The MPU registers.
+    pub(crate) fn mpu(&self) -> crate::memory::Mpu {
+        let state = self.state.lock().unwrap();
+        crate::memory::Mpu {
+            ctrl: state.mpu_ctrl,
+            regions: state.mpu,
+        }
+    }
+
     pub(crate) fn undefined_instruction_exception(
         &self,
         active: u16,
@@ -427,7 +451,40 @@ impl System {
         }
         let mut state = self.state.lock().unwrap();
         state.scb[0x28 / 4] |= 1 << 16; // CFSR.UNDEFINSTR
-        let priority = (state.scb[6] >> 16) as u8;
+        Self::configurable_fault(&mut state, 6, active, exception_masks, basepri)
+    }
+
+    /// Record an MPU violation: a data access at `address`, or an
+    /// instruction fetch. Returns MemManage, or HardFault when MemManage is
+    /// disabled or cannot preempt.
+    pub(crate) fn mem_manage_exception(
+        &self,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+        address: Option<u32>,
+    ) -> u16 {
+        let mut state = self.state.lock().unwrap();
+        match address {
+            Some(address) => {
+                state.scb[0x28 / 4] |= (1 << 7) | (1 << 1); // MMARVALID, DACCVIOL
+                state.scb[0x34 / 4] = address; // MMFAR
+            }
+            None => state.scb[0x28 / 4] |= 1, // IACCVIOL
+        }
+        Self::configurable_fault(&mut state, 4, active, exception_masks, basepri)
+    }
+
+    /// MemManage (4) or UsageFault (6) if enabled in SHCSR and able to
+    /// preempt; otherwise escalate to HardFault.
+    fn configurable_fault(
+        state: &mut Registers,
+        number: u16,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+    ) -> u16 {
+        let priority = (state.scb[6] >> ((number - 4) * 8)) as u8;
         let preempts = match active {
             0 => true,
             4..=6 => priority < (state.scb[6] >> ((active - 4) * 8)) as u8,
@@ -440,12 +497,13 @@ impl System {
             }
             _ => false,
         };
+        // SHCSR.MEMFAULTENA (16) and USGFAULTENA (18).
         if exception_masks == 0
             && (basepri == 0 || priority < basepri)
             && preempts
-            && state.scb[0x24 / 4] & (1 << 18) != 0
+            && state.scb[0x24 / 4] & (1 << (number + 12)) != 0
         {
-            return 6;
+            return number;
         }
         state.scb[0x2c / 4] |= 1 << 30; // HFSR.FORCED
         3

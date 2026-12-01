@@ -1157,3 +1157,88 @@ fn delay_loops_fast_forward_while_running_but_single_step_exactly() {
     }
     assert_eq!(engine.cpu().registers()[0], 198);
 }
+
+/// Boot an H725 whose MPU gives unprivileged code all of AXI SRAM except
+/// a privileged-only page at 0x2400_1000, and read-only flash. Vectors:
+/// HardFault hits `bkpt #3`, MemManage `bkpt #4`.
+fn mpu_engine(code: &[u16], shcsr: u32, ram_attributes: u32) -> Engine {
+    let profile = Profile::stm32h725vet6();
+    let mut firmware = vec![0; 0x40];
+    let handlers = FLASH + 0x40;
+    firmware[..4].copy_from_slice(&0x2401_0000u32.to_le_bytes());
+    firmware[4..8].copy_from_slice(&(FLASH + 0x45).to_le_bytes());
+    firmware[12..16].copy_from_slice(&(handlers | 1).to_le_bytes());
+    firmware[16..20].copy_from_slice(&(handlers + 3).to_le_bytes());
+    for word in [0xbe03, 0xbe04].into_iter().chain(code.iter().copied()) {
+        firmware.extend(u16::to_le_bytes(word));
+    }
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    let bus = engine.bus_mut();
+    bus.map_cortex_system(profile.cpu, FLASH).unwrap();
+    for (address, value) in [
+        (0xe000_ed9c, 0x2400_0010), // region 0: AXI SRAM 128 KiB
+        (0xe000_eda0, ram_attributes | (16 << 1) | 1),
+        (0xe000_ed9c, 0x2400_1011), // region 1: 4 KiB privileged only
+        (0xe000_eda0, (1 << 24) | (11 << 1) | 1),
+        (0xe000_ed9c, FLASH | 0x12), // region 2: flash read-only
+        (0xe000_eda0, (6 << 24) | (18 << 1) | 1),
+        (0xe000_ed24, shcsr),
+        (0xe000_ed94, 5), // ENABLE | PRIVDEFENA
+    ] {
+        bus.write(address, Width::Word, value).unwrap();
+    }
+    engine.set_speed(0);
+    engine.run(Some(100)).unwrap();
+    while engine.tick().is_some() {}
+    engine
+}
+
+const DROP_PRIVILEGE: [u16; 3] = [0x2001, 0xf380, 0x8814]; // movs r0, #1; msr control, r0
+const R1_PROTECTED: [u16; 4] = [0xf241, 0x0100, 0xf2c2, 0x4100]; // r1 = 0x2400_1000
+
+#[test]
+fn mpu_violation_takes_a_precise_mem_manage_fault() {
+    let mut code = DROP_PRIVILEGE.to_vec();
+    code.extend(R1_PROTECTED);
+    code.extend([0x680a, 0xbe01]); // ldr r2, [r1]; bkpt #1
+    let load = FLASH + 0x44 + 2 * (code.len() as u32 - 2);
+    let engine = mpu_engine(&code, 1 << 16, 3 << 24);
+    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(4))));
+    let bus = engine.bus();
+    let read = |address| bus.read(address, Width::Word).unwrap();
+    assert_eq!(read(0xe000_ed28), 0x82); // MMARVALID | DACCVIOL
+    assert_eq!(read(0xe000_ed34), 0x2400_1000);
+    assert_eq!(read(0xe000_ed2c), 0);
+    // The frame returns to the load, which did not run.
+    assert_eq!(read(engine.cpu().msp() + 24), load);
+    assert_eq!(read(engine.cpu().msp() + 8), 0);
+}
+
+#[test]
+fn disabled_mem_manage_escalates_and_privileged_code_uses_the_default_map() {
+    let mut code = DROP_PRIVILEGE.to_vec();
+    code.extend(R1_PROTECTED);
+    code.extend([0x600a, 0xbe01]); // str r2, [r1]; bkpt #1
+    let engine = mpu_engine(&code, 0, 3 << 24);
+    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(3))));
+    assert_eq!(engine.bus().read(0xe000_ed2c, Width::Word).unwrap(), 1 << 30);
+
+    // Privileged: the protected page is allowed, and so is unmapped-by-MPU
+    // SRAM4 through PRIVDEFENA.
+    let mut code = R1_PROTECTED.to_vec();
+    code.extend([0x600a, 0xf241, 0x0100, 0xf6c3, 0x0100, 0x600a, 0xbe01]);
+    let engine = mpu_engine(&code, 1 << 16, 3 << 24);
+    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(1))));
+}
+
+#[test]
+fn fetching_from_execute_never_memory_is_an_instruction_access_violation() {
+    // AXI SRAM is XN; branch to 0x2400_0000 in thread mode.
+    let mut code = vec![0xf240, 0x0101, 0xf2c2, 0x4100]; // r1 = 0x2400_0001
+    code.extend([0x4708, 0xbe01]); // bx r1
+    let engine = mpu_engine(&code, 1 << 16, (1 << 28) | (3 << 24));
+    assert!(matches!(engine.state(), State::Paused(StopReason::Breakpoint(4))));
+    let read = |address| engine.bus().read(address, Width::Word).unwrap();
+    assert_eq!(read(0xe000_ed28), 1); // IACCVIOL, no fault address
+    assert_eq!(read(engine.cpu().msp() + 24), 0x2400_0000);
+}

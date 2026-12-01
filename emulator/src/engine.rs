@@ -94,7 +94,7 @@ pub struct EngineSnapshot {
 
 const SNAPSHOT_ID: [u8; 8] = *b"STM32SAV";
 const SNAPSHOT_VERSION: u32 = 1;
-const MAX_CATCH_UP: Duration = Duration::from_millis(12);
+const MAX_CATCH_UP: Duration = Duration::from_millis(100);
 /// Steps per `tick`. Decoded blocks run whole only within one batch, so
 /// larger batches interpret fewer block tails.
 const BATCH: u64 = 2048;

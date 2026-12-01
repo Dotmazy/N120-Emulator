@@ -17,7 +17,17 @@ use crate::{
     snapshot::SnapshotError,
 };
 
+mod mpu;
+
+pub(crate) use mpu::Mpu;
+use mpu::Use;
+
 const PAGE_SIZE: usize = 4096;
+
+/// Extra core cycles a core access to a peripheral register takes, for the
+/// Cortex-M7's bus matrix and AHB/APB bridges. shortcut: one figure for every
+/// peripheral; measure per bus on hardware if timing needs to be closer.
+const PERIPHERAL_WAIT_CYCLES: u64 = 16;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
@@ -78,6 +88,12 @@ pub struct Bus {
     controlled_storage: Vec<Option<usize>>,
     system_cycles: Option<Arc<AtomicU64>>,
     system: Option<system::System>,
+    // Board ticks per core cycle (32.32) and the fraction of a tick not yet
+    // counted. Instructions take one core cycle; peripheral accesses more.
+    // shortcut: the fraction is not saved in sessions, so a resumed session
+    // may be up to one board tick off; save it if exact resumes matter.
+    retire_scale: Arc<AtomicU64>,
+    retire_fraction: Cell<u64>,
     timed_devices: Vec<usize>,
     cycle_events: CycleEvents,
     sleep_pace_deadline: Option<u64>,
@@ -85,6 +101,22 @@ pub struct Bus {
     code_epoch: u64,
     // Bumped when host pointers from `fast_page` may no longer be valid.
     memory_epoch: u64,
+    // The MPU configuration, and the core's (privileged, negative priority)
+    // context while it runs. Host accesses have no context and are not
+    // checked.
+    mpu: Mpu,
+    core: Option<(bool, bool)>,
+    last_core: (bool, bool),
+    // Bumped when the MPU configuration (`mpu_epoch`) or, with the MPU on,
+    // the core's context (`access_epoch`) changes.
+    mpu_epoch: u64,
+    access_epoch: u64,
+    // The address of the last access the MPU refused, and whether it was a
+    // fetch, for the MemManage fault.
+    mpu_fault: Cell<Option<(u32, bool)>>,
+    // Per 4 KiB page: low 32 bits of `mpu_epoch`, page number, privilege
+    // and the permitted uses, for pages one MPU check covers.
+    mpu_pages: [Cell<u64>; 64],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,16 +533,19 @@ impl Bus {
         for (region, pages) in self.storage.iter_mut().zip(pages) {
             region.pages = pages;
             self.memory_epoch += 1;
+            self.access_epoch += 1;
             for page in 0..region.code.len() {
                 region.touch(page);
             }
         }
+        self.retire_fraction.set(0);
         if let (Some(clock), Some(cycles)) = (&self.system_cycles, saved.cycles) {
             clock.store(cycles, Ordering::Relaxed);
             if !self.timed_devices.is_empty() {
                 self.cycle_events.schedule(cycles);
             }
         }
+        self.refresh_mpu();
         Ok(())
     }
 
@@ -525,11 +560,20 @@ impl Bus {
             controlled_storage: Vec::new(),
             system_cycles: None,
             system: None,
+            retire_scale: Arc::new(AtomicU64::new(system::UNIT_SCALE)),
+            retire_fraction: Cell::new(0),
             timed_devices: Vec::new(),
             cycle_events: CycleEvents::new(),
             sleep_pace_deadline: None,
             code_epoch: 0,
             memory_epoch: 0,
+            mpu: Mpu::default(),
+            core: None,
+            last_core: (true, false),
+            mpu_epoch: 0,
+            access_epoch: 0,
+            mpu_fault: Cell::new(None),
+            mpu_pages: [const { Cell::new(0) }; 64],
         };
         let mut backing = HashMap::new();
         for region in &profile.memory {
@@ -691,6 +735,7 @@ impl Bus {
             return Err(error);
         }
         self.system_cycles = Some(cycles);
+        self.retire_scale = system.retire_scale();
         self.system = Some(system);
         Ok(())
     }
@@ -814,12 +859,26 @@ impl Bus {
     }
 
     pub(crate) fn instruction_retired(&mut self) {
+        self.spend_core_cycles(1);
+    }
+
+    /// Advance the board clock by core cycles at the current core clock.
+    fn spend_core_cycles(&self, core_cycles: u64) {
         if let Some(cycles) = &self.system_cycles {
+            let total = self.retire_fraction.get()
+                + core_cycles * self.retire_scale.load(Ordering::Relaxed);
+            self.retire_fraction.set(total & 0xffff_ffff);
             // Only the owning bus advances the clock. Shared handles can read
             // it while the core runs, so publish with a relaxed atomic store.
-            let next = cycles.load(Ordering::Relaxed).wrapping_add(1);
+            let next = cycles.load(Ordering::Relaxed).wrapping_add(total >> 32);
             cycles.store(next, Ordering::Relaxed);
         }
+    }
+
+    /// The core-cycle scale and tick fraction, for native code that retires
+    /// instructions in batches like `instruction_retired`.
+    pub(crate) fn retire_state(&self) -> (*const u64, *mut u64) {
+        (self.retire_scale.as_ptr(), self.retire_fraction.as_ptr())
     }
 
     pub fn instruction_clock(&self) -> Option<InstructionClock> {
@@ -978,17 +1037,20 @@ impl Bus {
     }
 
     fn locate_index(&self, address: u32, len: u64) -> Result<(usize, u32), MemoryError> {
+        self.find_index(address, len).ok_or_else(|| {
+            MemoryError(format!(
+                "unmapped or cross-region access at {address:#010x} ({len} bytes)"
+            ))
+        })
+    }
+
+    /// `locate_index` without building an error, for lookups that may miss.
+    fn find_index(&self, address: u32, len: u64) -> Option<(usize, u32)> {
         let index = self
             .mappings
-            .partition_point(|region| region.base <= address);
-        if let Some(index) = index.checked_sub(1)
-            && let Some(offset) = self.mappings[index].offset(address, len)
-        {
-            return Ok((index, offset));
-        }
-        Err(MemoryError(format!(
-            "unmapped or cross-region access at {address:#010x} ({len} bytes)"
-        )))
+            .partition_point(|region| region.base <= address)
+            .checked_sub(1)?;
+        Some((index, self.mappings[index].offset(address, len)?))
     }
 
     fn locate(&self, address: u32, len: u64) -> Result<(&Mapping, u32), MemoryError> {
@@ -1030,7 +1092,133 @@ impl Bus {
                 "unaligned peripheral access at {address:#010x}"
             )));
         }
+        let kind = if access == Access::Write { Use::Write } else { Use::Read };
+        self.check_mpu(address, width.bytes(), kind)?;
+        if self.core.is_some()
+            && matches!(mapping.target, Target::Device { .. })
+            && mapping.permissions & Access::Execute as u8 == 0
+        {
+            self.spend_core_cycles(PERIPHERAL_WAIT_CYCLES);
+        }
         Ok((mapping.target, offset))
+    }
+
+    /// Refuse a core access the MPU does not permit, recording it for the
+    /// MemManage fault.
+    #[inline(always)]
+    fn check_mpu(&self, address: u32, bytes: u32, access: Use) -> Result<(), MemoryError> {
+        self.mpu_fault.set(None);
+        let Some((privileged, negative)) = self.core else {
+            return Ok(());
+        };
+        let last = address.wrapping_add(bytes - 1);
+        if !self.mpu.applies(negative)
+            || if address >> 12 == last >> 12 {
+                self.page_allows(address, access, privileged)
+            } else {
+                self.mpu.allows(address, access, privileged)
+                    && self.mpu.allows(last, access, privileged)
+            }
+        {
+            return Ok(());
+        }
+        self.mpu_fault.set(Some((address, access == Use::Fetch)));
+        Err(MemoryError(format!("MPU denies access at {address:#010x}")))
+    }
+
+    /// `Mpu::allows`, cached per page where the page is uniform.
+    fn page_allows(&self, address: u32, access: Use, privileged: bool) -> bool {
+        let page = address >> 12;
+        let key = (self.mpu_epoch & 0xffff_ffff) << 32
+            | u64::from(page) << 12
+            | u64::from(privileged) << 3
+            | 1 << 4;
+        let bit = match access {
+            Use::Read => 1,
+            Use::Write => 2,
+            Use::Fetch => 4,
+        };
+        let cell = &self.mpu_pages[page as usize % 64];
+        let entry = cell.get();
+        if entry & !7 == key {
+            return entry & bit != 0;
+        }
+        if !self.mpu.uniform(page << 12) {
+            return self.mpu.allows(address, access, privileged);
+        }
+        let permits = [Use::Read, Use::Write, Use::Fetch]
+            .iter()
+            .zip([1, 2, 4])
+            .filter(|&(&kind, _)| self.mpu.allows(page << 12, kind, privileged))
+            .fold(0, |bits, (_, bit)| bits | bit);
+        cell.set(key | permits);
+        permits & bit != 0
+    }
+
+    /// Set the core's context while it runs, or `None` for host accesses.
+    pub(crate) fn set_core(&mut self, core: Option<(bool, bool)>) {
+        if let Some(context) = core
+            && context != self.last_core
+        {
+            if self.mpu.applies(false) {
+                // Fast paths cached permissions for the old context.
+                self.access_epoch += 1;
+                self.memory_epoch += 1;
+            }
+            self.last_core = context;
+        }
+        self.core = core;
+    }
+
+    /// Changes whenever MPU permissions for the running core may differ.
+    pub(crate) fn access_epoch(&self) -> u64 {
+        self.access_epoch
+    }
+
+    /// Changes whenever the MPU registers change.
+    pub(crate) fn mpu_epoch(&self) -> u64 {
+        self.mpu_epoch
+    }
+
+    pub(crate) fn mem_manage_exception(
+        &self,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+        address: Option<u32>,
+    ) -> u16 {
+        self.system.as_ref().map_or(3, |system| {
+            system.mem_manage_exception(active, exception_masks, basepri, address)
+        })
+    }
+
+    /// Whether the core may fetch the instruction at `address`, and the
+    /// privilege the answer is for; `None` when the MPU does not apply.
+    pub(crate) fn fetch_context(&self) -> Option<bool> {
+        let (privileged, negative) = self.core?;
+        self.mpu.applies(negative).then_some(privileged)
+    }
+
+    pub(crate) fn may_fetch(&self, address: u32, bytes: u32, privileged: bool) -> bool {
+        self.page_allows(address, Use::Fetch, privileged)
+            && self.page_allows(address.wrapping_add(bytes - 1), Use::Fetch, privileged)
+    }
+
+    /// The access the MPU refused, if the last error was that: (address,
+    /// whether it was an instruction fetch).
+    pub(crate) fn take_mpu_fault(&self) -> Option<(u32, bool)> {
+        self.mpu_fault.take()
+    }
+
+    /// Reload the MPU registers after they may have changed.
+    fn refresh_mpu(&mut self) {
+        let mpu = self.system.as_ref().map(system::System::mpu).unwrap_or_default();
+        if mpu != self.mpu {
+            self.mpu = mpu;
+            self.mpu_epoch += 1;
+            self.access_epoch += 1;
+            self.memory_epoch += 1;
+        }
     }
 
     fn enabled(&self, gate: Option<Gate>) -> bool {
@@ -1068,9 +1256,13 @@ impl Bus {
         needs_second: impl FnOnce(u16) -> bool,
     ) -> Result<(u16, Option<u16>), MemoryError> {
         let (mapping, offset) = self.fetch_mapping(address)?;
+        self.check_mpu(address, 2, Use::Fetch)?;
         let first = self.read_target(mapping.target, offset, Width::Half) as u16;
         let second = (needs_second(first) && mapping.size - offset >= 4)
             .then(|| self.read_target(mapping.target, offset + 2, Width::Half) as u16);
+        if second.is_some() {
+            self.check_mpu(address.wrapping_add(2), 2, Use::Fetch)?;
+        }
         Ok((first, second))
     }
 
@@ -1113,12 +1305,20 @@ impl Bus {
     /// until `memory_epoch` changes.
     pub(crate) fn fast_page(&mut self, address: u32, write: bool) -> Option<*mut u8> {
         let page_start = address & !(PAGE_SIZE as u32 - 1);
-        let (index, offset) = self.locate_index(page_start, PAGE_SIZE as u64).ok()?;
+        let (index, offset) = self.find_index(page_start, PAGE_SIZE as u64)?;
         let mapping = &self.mappings[index];
         let access = if write { Access::Write } else { Access::Read };
         let Target::Storage(storage) = mapping.target else {
             return None;
         };
+        if let Some((privileged, negative)) = self.core
+            && self.mpu.applies(negative)
+        {
+            let kind = if write { Use::Write } else { Use::Read };
+            if !self.mpu.uniform(page_start) || !self.page_allows(page_start, kind, privileged) {
+                return None;
+            }
+        }
         let storage = &mut self.storage[storage];
         let page = offset as usize / PAGE_SIZE;
         if mapping.permissions & access as u8 == 0
@@ -1205,6 +1405,9 @@ impl Bus {
                     self.memory_epoch += 1;
                     self.storage[*storage].apply(operation)?;
                 }
+                if (0xe000_ed94..0xe000_edbc).contains(&address) {
+                    self.refresh_mpu();
+                }
             }
             Target::Device { .. } => {}
         }
@@ -1240,6 +1443,7 @@ impl Bus {
         if let Some(system) = &self.system {
             system.set_reset_vector_base(vector_base);
         }
+        self.refresh_mpu();
     }
 }
 

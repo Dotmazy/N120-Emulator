@@ -17,7 +17,7 @@ use cranelift_codegen::{
     isa::TargetFrontendConfig,
     settings::{self, Configurable},
 };
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Module, default_libcall_names};
 
@@ -38,13 +38,18 @@ pub(super) type BlockFn = unsafe extern "C" fn(*mut Cpu, *mut Run) -> u32;
 pub(super) struct Run {
     /// The banked stack pointer selected when the block started.
     pub(super) sp: *mut u32,
-    /// The board clock, advanced once per retired instruction.
+    /// The board clock and `Bus::retire_state`: board ticks per core cycle
+    /// and the uncounted fraction of a tick.
     pub(super) cycles: *mut u64,
+    pub(super) scale: *const u64,
+    pub(super) fraction: *mut u64,
     pub(super) bus: *mut Bus,
     pub(super) block: *const Block,
     pub(super) idle_ticks: u64,
     pub(super) result: Option<Result<StepOutcome, CpuError>>,
     pub(super) tlb: *mut Tlb,
+    /// `Bus::access_epoch` when the block started; a change ends it.
+    pub(super) access_epoch: u64,
 }
 
 const TLB_SLOTS: usize = 256;
@@ -63,6 +68,9 @@ pub(super) struct Tlb {
     read: [TlbEntry; TLB_SLOTS],
     write: [TlbEntry; TLB_SLOTS],
     epoch: u64,
+    // Pages known not to qualify, per table, so device polling does not
+    // retry `fast_page` on every access.
+    refused: [[u32; TLB_SLOTS]; 2],
 }
 
 impl Tlb {
@@ -75,6 +83,7 @@ impl Tlb {
             read: [empty; TLB_SLOTS],
             write: [empty; TLB_SLOTS],
             epoch: u64::MAX,
+            refused: [[u32::MAX; TLB_SLOTS]; 2],
         })
     }
 
@@ -84,16 +93,25 @@ impl Tlb {
             for entry in self.read.iter_mut().chain(&mut self.write) {
                 entry.tag = u32::MAX;
             }
+            self.refused = [[u32::MAX; TLB_SLOTS]; 2];
             self.epoch = bus.memory_epoch();
         }
     }
 
     fn fill(&mut self, bus: &mut Bus, address: u32, write: bool) {
         self.sync(bus);
-        if let Some(host) = bus.fast_page(address, write) {
-            let page = address >> 12;
-            let table = if write { &mut self.write } else { &mut self.read };
-            table[page as usize % TLB_SLOTS] = TlbEntry { tag: page, host };
+        let page = address >> 12;
+        let slot = page as usize % TLB_SLOTS;
+        let refused = &mut self.refused[usize::from(write)][slot];
+        if *refused == page {
+            return;
+        }
+        match bus.fast_page(address, write) {
+            Some(host) => {
+                let table = if write { &mut self.write } else { &mut self.read };
+                table[slot] = TlbEntry { tag: page, host };
+            }
+            None => *refused = page,
         }
     }
 }
@@ -286,8 +304,10 @@ struct Gen<'a> {
     load: SigRef,
     store: SigRef,
     multiple: SigRef,
-    /// Instructions retired since the clock was last advanced.
-    pending: i64,
+    /// Instructions retired since the clock was last advanced (I64).
+    pending: Variable,
+    scale: Value,
+    fraction: Value,
     /// Instructions processed so far.
     count: u32,
     /// Cached registers; index 13 is the banked SP.
@@ -313,6 +333,15 @@ impl<'a> Gen<'a> {
         let cycles = b
             .ins()
             .load(pointer, flags(), run, offset_of!(Run, cycles) as i32);
+        let scale = b
+            .ins()
+            .load(pointer, flags(), run, offset_of!(Run, scale) as i32);
+        let fraction = b
+            .ins()
+            .load(pointer, flags(), run, offset_of!(Run, fraction) as i32);
+        let pending = b.declare_var(I64);
+        let zero = b.ins().iconst(I64, 0);
+        b.def_var(pending, zero);
         let [step, load, store, multiple] = helpers.map(|signature| b.import_signature(signature));
         Self {
             b,
@@ -325,7 +354,9 @@ impl<'a> Gen<'a> {
             load,
             store,
             multiple,
-            pending: 0,
+            pending,
+            scale,
+            fraction,
             count: 0,
             regs: [None; 16],
             dirty: 0,
@@ -419,29 +450,27 @@ impl<'a> Gen<'a> {
     }
 
     fn add_pending(&mut self, instructions: i64) {
-        self.pending += instructions;
+        let pending = self.b.use_var(self.pending);
+        let pending = self.b.ins().iadd_imm_s(pending, instructions);
+        self.b.def_var(self.pending, pending);
     }
 
-    /// Advance the clock one tick per pending instruction, like as many
-    /// `Bus::instruction_retired` calls.
+    /// Advance the clock for pending instructions, one core cycle each at the
+    /// current core clock, exactly like as many `Bus::instruction_retired`.
     fn flush_clock(&mut self) {
-        self.advance_clock(self.pending);
-        self.pending = 0;
-    }
-
-    fn advance_clock(&mut self, ticks: i64) {
-        if ticks != 0 {
-            let now = self.b.ins().load(I64, flags(), self.cycles, 0);
-            let now = self.b.ins().iadd_imm_s(now, ticks);
-            self.b.ins().store(flags(), now, self.cycles, 0);
-        }
-    }
-
-    /// Charge pending ticks for a bus call on a path that rejoins the main
-    /// path, which still holds them as pending. Returns what to back out.
-    fn charge_for_call(&mut self) -> i64 {
-        self.advance_clock(self.pending);
-        self.pending
+        let pending = self.b.use_var(self.pending);
+        let scale = self.b.ins().load(I64, flags(), self.scale, 0);
+        let fraction = self.b.ins().load(I64, flags(), self.fraction, 0);
+        let ticks = self.b.ins().imul(pending, scale);
+        let total = self.b.ins().iadd(fraction, ticks);
+        let rest = self.b.ins().band_imm_s(total, 0xffff_ffff);
+        self.b.ins().store(flags(), rest, self.fraction, 0);
+        let whole = self.b.ins().ushr_imm_s(total, 32);
+        let now = self.b.ins().load(I64, flags(), self.cycles, 0);
+        let now = self.b.ins().iadd(now, whole);
+        self.b.ins().store(flags(), now, self.cycles, 0);
+        let zero = self.b.ins().iconst(I64, 0);
+        self.b.def_var(self.pending, zero);
     }
 
     /// Write back state, optionally set PC, and return `count`.
@@ -471,10 +500,10 @@ impl<'a> Gen<'a> {
         let stay = self.b.create_block();
         self.b.ins().brif(condition, exit, &[], stay, &[]);
         self.b.switch_to_block(exit);
-        let pending = self.pending;
-        self.pending += extra;
+        if extra != 0 {
+            self.add_pending(extra);
+        }
         self.leave(pc, count);
-        self.pending = pending;
         self.b.switch_to_block(stay);
     }
 
@@ -1201,7 +1230,7 @@ impl<'a> Gen<'a> {
             self.b.ins().jump(merge, &[one.into()]);
         }
         self.b.switch_to_block(slow);
-        let charged = self.charge_for_call();
+        self.flush_clock();
         let buffer = self.b.ins().stack_addr(self.pointer, slot, 0);
         let registers_value = self.i32(u32::from(registers));
         let load_value = self.i32(u32::from(load));
@@ -1211,7 +1240,6 @@ impl<'a> Gen<'a> {
             jit_multiple as *const () as i64,
             &[self.run, start, buffer, registers_value, load_value, left_value],
         );
-        self.advance_clock(-charged);
         self.b.ins().jump(merge, &[slow_status.into()]);
         self.b.switch_to_block(merge);
         let fault = self
@@ -1271,8 +1299,8 @@ impl<'a> Gen<'a> {
         self.b.ins().brif(slow, replay, &[], fast, &[]);
         self.b.switch_to_block(replay);
         self.spill();
-        // This path returns; the main path keeps its pending ticks.
-        self.advance_clock(self.pending);
+        // This path returns; the main path keeps its own pending count.
+        self.flush_clock();
         let pc_value = self.i32(pc);
         self.b
             .ins()
@@ -1385,7 +1413,7 @@ impl<'a> Gen<'a> {
         // pending ticks are backed out again so both paths merge alike. The
         // bus never sees core registers, so the register cache stays valid.
         self.b.switch_to_block(slow);
-        let charged = self.charge_for_call();
+        self.flush_clock();
         let width_value = self.b.ins().iconst(I32, width_bytes(width));
         let left = self.i32(left);
         let (slow_status, slow_value) = if let Some(value) = store_value {
@@ -1405,7 +1433,6 @@ impl<'a> Gen<'a> {
             let status = self.b.ins().ireduce(I32, high);
             (status, self.b.ins().ireduce(I32, packed))
         };
-        self.advance_clock(-charged);
         self.b.ins().jump(merge, &[slow_status.into(), slow_value.into()]);
         self.b.switch_to_block(merge);
         let value = load.then_some(merged_value);
@@ -1587,6 +1614,7 @@ unsafe extern "C" fn jit_step(cpu: *mut Cpu, run: *mut Run, index: u32, left: u3
         || cpu.it != 0
         || cpu.stack_pointer() != run.sp
         || !bus.code_valid(block.source, block.version, false)
+        || bus.access_epoch() != run.access_epoch
     {
         run.result = Some(result);
         return 0;
@@ -1621,7 +1649,9 @@ unsafe extern "C" fn jit_store(run: *mut Run, address: u32, width: u32, value: u
         Ok(()) => {
             unsafe { &mut *run.tlb }.fill(bus, address, true);
             u32::from(
-                bus.code_valid(block.source, block.version, false) && may_continue(bus, left, 1),
+                bus.code_valid(block.source, block.version, false)
+                    && bus.access_epoch() == run.access_epoch
+                    && may_continue(bus, left, 1),
             )
         }
         Err(error) => {
@@ -1672,7 +1702,9 @@ unsafe extern "C" fn jit_multiple(
     }
     match result {
         Ok(()) => u32::from(
-            bus.code_valid(block.source, block.version, false) && may_continue(bus, left, 1),
+            bus.code_valid(block.source, block.version, false)
+                && bus.access_epoch() == run.access_epoch
+                && may_continue(bus, left, 1),
         ),
         Err(error) => {
             run.result = Some(Err(error));
@@ -1744,10 +1776,37 @@ mod tests {
         [first, ((value >> 8) & 7) << 12 | register << 8 | (value & 0xff)]
     }
 
+    /// Host writes that enable the MPU with random AXI SRAM regions, for an
+    /// unprivileged program.
+    fn random_mpu(rng: &mut Rng) -> Vec<(u32, u32)> {
+        let region = |number: u32, base: u32, log: u32, attributes: u32| {
+            [
+                (0xe000_ed9c, base | 0x10 | number),
+                (0xe000_eda0, attributes | (log - 1) << 1 | 1),
+            ]
+        };
+        let log = 5 + (rng.next() % 10) as u32;
+        let base = (0x2400_0000 + (rng.next() as u32 % 0x1_8000)) & !((1 << log) - 1);
+        let subregions = if log >= 8 { (rng.next() & 0xff) as u32 } else { 0 };
+        let mut writes = Vec::new();
+        writes.extend(region(0, 0x2400_0000, 17, 3 << 24));
+        writes.extend(region(1, base, log, ((rng.next() % 8) as u32) << 24 | subregions << 8));
+        // Flash read-only, sometimes not executable.
+        let never_execute = u32::from(rng.next().is_multiple_of(8)) << 28;
+        writes.extend(region(2, 0x0800_0000, 19, 6 << 24 | never_execute));
+        writes.push((0xe000_ed24, ((rng.next() & 1) as u32) << 16)); // MEMFAULTENA
+        writes.push((0xe000_ed94, 5)); // ENABLE | PRIVDEFENA
+        writes
+    }
+
     /// Registers start as AXI SRAM addresses, then a random body loops.
-    fn program(rng: &mut Rng) -> Vec<u8> {
+    /// With `unprivileged`, the program first drops privilege.
+    fn program(rng: &mut Rng, unprivileged: bool) -> Vec<u8> {
         let base = Profile::stm32h725vet6().firmware_base;
         let mut code: Vec<u16> = Vec::new();
+        if unprivileged {
+            code.extend([0x2001, 0xf380, 0x8814]); // movs r0, #1; msr control, r0
+        }
         for register in (0..13).chain([14]) {
             let value = 0x2400_0000 + ((rng.next() as u32 % 0x1_0000) & !3);
             code.extend(wide_move(false, register, value as u16));
@@ -1783,20 +1842,32 @@ mod tests {
                 code.extend([0xb500, 0xbd00]); // push {lr}; pop {pc}
             }
         }
+        // HardFault and MemManage spin, so their entry state is kept.
+        let handler = base + 0x40 + 2 * code.len() as u32;
+        code.push(0xe7fe);
         let mut image = vec![0; 0x40];
         image[..4].copy_from_slice(&0x2401_8000u32.to_le_bytes());
         image[4..8].copy_from_slice(&(base + 0x41).to_le_bytes());
+        image[12..16].copy_from_slice(&(handler | 1).to_le_bytes());
+        image[16..20].copy_from_slice(&(handler | 1).to_le_bytes());
         image.extend(code.iter().flat_map(|word| word.to_le_bytes()));
         image
     }
 
-    fn run(image: &[u8], interpreted: bool) -> (String, Vec<u32>) {
+    fn run(image: &[u8], mpu: &[(u32, u32)], interpreted: bool) -> (String, Vec<u32>) {
         let profile = Profile::stm32h725vet6();
         let mut engine = Engine::boot(&profile, image, None, None).unwrap();
         engine
             .bus_mut()
             .map_cortex_system(profile.cpu, profile.firmware_base)
             .unwrap();
+        for &(address, value) in mpu {
+            engine.bus_mut().write(address, Width::Word, value).unwrap();
+        }
+        // A core faster than the board clock: instructions retire fractions
+        // of a board tick.
+        let lines = engine.bus().interrupt_lines().unwrap();
+        lines.set_systick_clock(64_000_000, 520_000_000);
         if interpreted {
             // Any debugger breakpoint keeps the engine on single steps.
             engine.set_debug_breakpoint(0xffff_fff0, true);
@@ -1808,6 +1879,9 @@ mod tests {
         let mut state = cpu.registers().to_vec();
         state.extend([cpu.xpsr(), cpu.msp(), cpu.psp(), engine.executed() as u32]);
         state.push(engine.bus().instruction_clock().unwrap().ticks() as u32);
+        for status in [0xe000_ed28, 0xe000_ed2c, 0xe000_ed34] {
+            state.push(engine.bus().read(status, Width::Word).unwrap()); // CFSR, HFSR, MMFAR
+        }
         for address in (0x2400_0000..0x2401_8000).step_by(4) {
             state.push(engine.bus().read(address, Width::Word).unwrap());
         }
@@ -1818,9 +1892,11 @@ mod tests {
     fn native_blocks_match_the_interpreter_on_random_code() {
         let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
         for round in 0..2_000 {
-            let image = program(&mut rng);
-            let (native_state, native_values) = run(&image, false);
-            let (reference_state, reference_values) = run(&image, true);
+            let unprivileged = round % 2 == 1;
+            let image = program(&mut rng, unprivileged);
+            let mpu = if unprivileged { random_mpu(&mut rng) } else { Vec::new() };
+            let (native_state, native_values) = run(&image, &mpu, false);
+            let (reference_state, reference_values) = run(&image, &mpu, true);
             assert_eq!(native_state, reference_state, "round {round}");
             if let Some(index) = (0..native_values.len())
                 .find(|&index| native_values[index] != reference_values[index])
