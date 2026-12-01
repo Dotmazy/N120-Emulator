@@ -133,6 +133,10 @@ impl Matrix {
         self.power = Some(power);
     }
 
+    pub fn revised(&self) -> bool {
+        self.columns[2] == 11
+    }
+
     pub(crate) fn restore(&mut self, mut saved: Self) -> Result<(), SnapshotError> {
         if !matches!(saved.columns, [1, 9, 11, 4, 5, 6] | [1, 2, 3, 4, 5, 6]) {
             return Err(SnapshotError("invalid keyboard column mapping".into()));
@@ -224,7 +228,15 @@ impl Matrix {
         }
         let mut strong_low = 0;
         let mut weak_low = 0;
-        let mut values = [0xffff, 0xffff];
+        let mut values = self.ports.map(|(mode, pull, _)| {
+            let mut value = 0xffff;
+            for pin in 0..16 {
+                if (mode >> (2 * pin)) & 3 != 3 && (pull >> (2 * pin)) & 3 == 2 {
+                    value &= !(1 << pin);
+                }
+            }
+            value
+        });
         for (node, pin) in ROWS.into_iter().chain(self.columns).enumerate() {
             let (mode, pull, output) = self.ports[usize::from(node >= 9)];
             let mode = (mode >> (2 * pin)) & 3;
@@ -240,6 +252,8 @@ impl Matrix {
         for (node, pin) in ROWS.into_iter().chain(self.columns).enumerate() {
             if low & (1 << node) != 0 {
                 values[usize::from(node >= 9)] &= !(1 << pin);
+            } else {
+                values[usize::from(node >= 9)] |= 1 << pin;
             }
         }
         values[0] = (values[0] & !(1 << 9)) | (u32::from(self.vbus) << 9);
@@ -294,9 +308,12 @@ impl Device for MatrixGpio {
         }
         let mut input = self.matrix.lock().unwrap().input(self.port);
         let mode = self.gpio.read(0);
+        let open_drain = self.gpio.read(4);
         let output = self.gpio.read(0x14);
         for pin in 0..16 {
-            if (mode >> (2 * pin)) & 3 == 1 {
+            if (mode >> (2 * pin)) & 3 == 1
+                && (open_drain & (1 << pin) == 0 || output & (1 << pin) == 0)
+            {
                 input = (input & !(1 << pin)) | (output & (1 << pin));
             }
         }

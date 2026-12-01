@@ -1,11 +1,12 @@
 mod decode;
 mod float;
+mod jit;
 
 use serde::{Deserialize, Serialize};
 use std::{error::Error, fmt};
 
 use crate::{
-    memory::{Bus, MemoryError, WatchpointHit, Watchpoints, Width},
+    memory::{Bus, CodeSource, MemoryError, WatchpointHit, Watchpoints, Width},
     profiles::CpuType,
 };
 use decode::{Adjust, Alu, Instruction, Operand};
@@ -50,6 +51,124 @@ impl DecodeCache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Entry {
+    /// This instruction's address and the next one's.
+    pc: u32,
+    next: u32,
+    first: u16,
+    second: Option<u16>,
+    instruction: Option<Instruction>,
+}
+
+struct Block {
+    pc: u32,
+    source: CodeSource,
+    version: u64,
+    entries: Box<[Entry]>,
+    runs: u32,
+    native: Option<jit::BlockFn>,
+}
+
+impl Block {
+    const MAX_ENTRIES: usize = 64;
+
+    /// Decode a straight-line run starting at `pc`, within one code page.
+    fn build(bus: &mut Bus, kind: CpuType, pc: u32) -> Option<Self> {
+        let (source, version, range) = bus.code_source(pc)?;
+        let mut entries = Vec::new();
+        let mut address = pc;
+        while entries.len() < Self::MAX_ENTRIES && range.contains(&address) {
+            let Ok((first, second)) = bus.fetch_instruction(address, decode::is_wide) else {
+                break;
+            };
+            let size = if decode::is_wide(first) { 4 } else { 2 };
+            if size == 4 && (second.is_none() || range.end - address < 4) {
+                break;
+            }
+            let instruction = decode_opcode(first, second, kind);
+            entries.push(Entry {
+                pc: address,
+                next: address + size,
+                first,
+                second,
+                instruction,
+            });
+            address += size;
+            if ends_block(instruction) {
+                break;
+            }
+        }
+        (!entries.is_empty()).then(|| Self {
+            pc,
+            source,
+            version,
+            entries: entries.into_boxed_slice(),
+            runs: 0,
+            native: None,
+        })
+    }
+}
+
+/// Instructions after which straight-line decoding is wasted work. Others that
+/// leave the block (taken branches, PC loads) are caught when they run.
+fn ends_block(instruction: Option<Instruction>) -> bool {
+    match instruction {
+        None => true,
+        Some(Instruction::Branch { condition, .. }) => condition.is_none(),
+        Some(Instruction::Stack { registers, pop }) => pop && registers & 0x8000 != 0,
+        Some(
+            Instruction::Exchange { .. }
+            | Instruction::TableBranch { .. }
+            | Instruction::Wait { .. }
+            | Instruction::Break(_)
+            | Instruction::SupervisorCall,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// Decoded straight-line guest code, reused until its bytes change. Hot
+/// blocks also get native code.
+pub(crate) struct BlockCache {
+    epoch: u64,
+    slots: Box<[Option<Box<Block>>]>,
+    jit: Option<jit::Jit>,
+    tlb: Box<jit::Tlb>,
+}
+
+impl BlockCache {
+    const SLOT_BITS: u32 = 15;
+    /// Runs before a block is worth compiling.
+    const HOT: u32 = 32;
+    /// Compiled blocks kept before all code memory is released.
+    const MAX_COMPILED: usize = 20_000;
+
+    pub(crate) fn new(kind: CpuType) -> Self {
+        Self {
+            epoch: 0,
+            slots: (0..1 << Self::SLOT_BITS).map(|_| None).collect(),
+            // shortcut: native code assumes Cortex-M7 alignment rules, and is
+            // untested on Android, where executable memory may be refused;
+            // those keep the block interpreter.
+            jit: (kind == CpuType::CortexM7 && cfg!(not(target_os = "android")))
+                .then(jit::Jit::new)
+                .flatten(),
+            tlb: jit::Tlb::new(),
+        }
+    }
+
+    /// Drop every block, and with them all native code.
+    fn clear(&mut self) {
+        self.slots.iter_mut().for_each(|slot| *slot = None);
+        if let Some(jit) = &mut self.jit
+            && jit.compiled > 0
+        {
+            self.jit = jit::Jit::new();
+        }
+    }
+}
+
 fn decode_opcode(first: u16, second: Option<u16>, kind: CpuType) -> Option<Instruction> {
     match second {
         Some(second) => decode::decode32(first, second, kind),
@@ -63,6 +182,8 @@ const C: u32 = 1 << 29;
 const V: u32 = 1 << 28;
 const T: u32 = 1 << 24;
 const Q: u32 = 1 << 27;
+const PRIMASK: u32 = 1;
+const FAULTMASK: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepOutcome {
@@ -147,7 +268,8 @@ pub struct Cpu {
     msp: u32,
     psp: u32,
     control: u32,
-    primask: u32,
+    // Pack PRIMASK and FAULTMASK into the original snapshot's mask word.
+    exception_masks: u32,
     basepri: u8,
     it: u8,
     fpu: [u64; 16],
@@ -168,7 +290,7 @@ impl Cpu {
             msp: 0,
             psp: 0,
             control: 0,
-            primask: 0,
+            exception_masks: 0,
             basepri: 0,
             it: 0,
             fpu: [0; 16],
@@ -217,7 +339,10 @@ impl Cpu {
         self.control
     }
     pub fn primask(&self) -> u32 {
-        self.primask
+        self.exception_masks & PRIMASK
+    }
+    pub fn faultmask(&self) -> u32 {
+        (self.exception_masks & FAULTMASK) >> 1
     }
     pub fn pc(&self) -> u32 {
         self.registers[15]
@@ -257,10 +382,19 @@ impl Cpu {
     ) -> Result<StepOutcome, CpuError> {
         let _sample = crate::perf::instruction();
         let result = self.step_instruction(bus, cache, idle_ticks, debug_points);
+        self.finish_step(bus, result)
+    }
+
+    /// Turn faults that the core handles itself into exceptions or lock-up.
+    fn finish_step(
+        &mut self,
+        bus: &mut Bus,
+        result: Result<StepOutcome, CpuError>,
+    ) -> Result<StepOutcome, CpuError> {
         let active = (self.xpsr & 0x1ff) as u16;
         match result {
             Err(error)
-                if matches!(active, 2 | 3)
+                if (matches!(active, 2 | 3) || self.faultmask() != 0)
                     && matches!(
                         error,
                         CpuError::Memory(_)
@@ -270,7 +404,7 @@ impl Cpu {
                     ) =>
             {
                 if matches!(error, CpuError::UndefinedInstruction(_)) {
-                    bus.undefined_instruction_exception(active, self.primask, self.basepri);
+                    bus.undefined_instruction_exception(active, self.exception_masks, self.basepri);
                 }
                 Err(self.lock_up(active, error))
             }
@@ -279,7 +413,7 @@ impl Cpu {
                     return Err(CpuError::UndefinedInstruction(pc));
                 };
                 let exception =
-                    bus.undefined_instruction_exception(active, self.primask, self.basepri);
+                    bus.undefined_instruction_exception(active, self.exception_masks, self.basepri);
                 match self.enter_exception(bus, vectors, exception) {
                     Ok(()) => {
                         bus.instruction_retired();
@@ -314,24 +448,135 @@ impl Cpu {
         idle_ticks: u64,
         debug_points: impl FnOnce(u32) -> (bool, Option<&'a Watchpoints>),
     ) -> Result<StepOutcome, CpuError> {
-        let interrupt_sample = crate::perf::scope(crate::perf::Area::Interrupts);
-        let pending = bus.pending_exception(self.basepri, (self.xpsr & 0x1ff) as u16);
-        if let Some(event) = self.wait_for_event {
-            if pending.is_none() && !(event && bus.take_event()) {
-                bus.advance_sleep(idle_ticks);
-                return Ok(StepOutcome::Waiting);
-            }
-            if event {
-                bus.take_event();
-            }
-            self.wait_for_event = None;
+        if self.take_interrupts(bus, idle_ticks)? {
+            return Ok(StepOutcome::Waiting);
         }
-        if self.primask == 0
-            && let Some((vectors, number)) = pending
+        self.fetch_and_execute(bus, cache, idle_ticks, debug_points)
+    }
+
+    /// Run up to `budget` instructions from a decoded block at PC. Returns the
+    /// last instruction's outcome and how many instructions retired before it.
+    pub(crate) fn run_block(
+        &mut self,
+        bus: &mut Bus,
+        blocks: &mut BlockCache,
+        budget: u64,
+        idle_ticks: u64,
+    ) -> (Result<StepOutcome, CpuError>, u64) {
+        let _sample = crate::perf::instruction();
+        // Chain blocks while each ends normally, so the engine loop runs once
+        // per budget rather than once per block.
+        let mut retired = 0;
+        loop {
+            let (result, done) = self.run_block_inner(bus, blocks, budget - retired, idle_ticks);
+            retired += done;
+            if !matches!(result, Ok(StepOutcome::Executed))
+                || retired + 1 >= budget
+                || bus.reset_pending()
+            {
+                return (self.finish_step(bus, result), retired);
+            }
+            retired += 1;
+        }
+    }
+
+    fn run_block_inner(
+        &mut self,
+        bus: &mut Bus,
+        blocks: &mut BlockCache,
+        budget: u64,
+        idle_ticks: u64,
+    ) -> (Result<StepOutcome, CpuError>, u64) {
+        match self.take_interrupts(bus, idle_ticks) {
+            Ok(false) => {}
+            Ok(true) => return (Ok(StepOutcome::Waiting), 0),
+            Err(error) => return (Err(error), 0),
+        }
+        if blocks.epoch != bus.code_epoch()
+            || blocks.jit.as_ref().is_some_and(|jit| jit.compiled >= BlockCache::MAX_COMPILED)
         {
-            self.enter_exception(bus, vectors, number)?;
+            blocks.clear();
+            blocks.epoch = bus.code_epoch();
         }
-        interrupt_sample.finish();
+        let pc = self.pc();
+        let BlockCache { slots, jit, tlb, .. } = blocks;
+        let slot = &mut slots[(pc >> 1) as usize & ((1 << BlockCache::SLOT_BITS) - 1)];
+        if !slot.as_ref().is_some_and(|block| {
+            block.pc == pc && bus.code_valid(block.source, block.version, true)
+        }) {
+            *slot = Block::build(bus, self.kind, pc).map(Box::new);
+        }
+        let Some(block) = slot else {
+            // Uncacheable code still runs, one instruction at a time.
+            return (self.fetch_and_execute(bus, None, idle_ticks, |_| (false, None)), 0);
+        };
+        block.runs = block.runs.saturating_add(1);
+        if block.runs == BlockCache::HOT
+            && let Some(jit) = jit
+        {
+            block.native = jit.compile(block);
+        }
+        // Native code runs whole blocks; a block that may need to stop early
+        // for the budget or a due interrupt check is interpreted instead.
+        let length = block.entries.len() as u64;
+        if let Some(code) = block.native
+            && self.it == 0
+            && budget >= length
+            && bus.due_in() >= length
+        {
+            let mut scratch = 0;
+            tlb.sync(bus);
+            let cpu: *mut Cpu = self;
+            let mut run = jit::Run {
+                // SAFETY: `cpu` is live; the block only uses it through raw pointers.
+                sp: unsafe { (*cpu).stack_pointer() },
+                cycles: bus.cycles_ptr().unwrap_or(&raw mut scratch),
+                bus,
+                block: &**block,
+                idle_ticks,
+                result: None,
+                tlb: &mut **tlb,
+            };
+            // SAFETY: the code was compiled from this block, and every pointer
+            // in `run` stays valid and unaliased for the call.
+            let processed = unsafe { code(cpu, &mut run) };
+            let result = run.result.take().unwrap_or(Ok(StepOutcome::Executed));
+            return (result, u64::from(processed) - 1);
+        }
+        let budget = budget.clamp(1, block.entries.len() as u64) as usize;
+        for (retired, entry) in block.entries[..budget].iter().enumerate() {
+            let next = entry.next;
+            let result = self.execute_fetched(
+                bus,
+                entry.pc,
+                entry.first,
+                entry.second,
+                || entry.instruction,
+                None,
+                idle_ticks,
+            );
+            // Leave on anything a following instruction must not run past:
+            // control flow, waits, due interrupts or writes to this code.
+            if retired + 1 == budget
+                || !matches!(result, Ok(StepOutcome::Executed))
+                || self.pc() != next
+                || self.wait_for_event.is_some()
+                || bus.interrupt_due()
+                || !bus.code_valid(block.source, block.version, false)
+            {
+                return (result, retired as u64);
+            }
+        }
+        unreachable!("the last budgeted entry returns")
+    }
+
+    fn fetch_and_execute<'a>(
+        &mut self,
+        bus: &mut Bus,
+        cache: Option<&mut DecodeCache>,
+        idle_ticks: u64,
+        debug_points: impl FnOnce(u32) -> (bool, Option<&'a Watchpoints>),
+    ) -> Result<StepOutcome, CpuError> {
         let pc = self.pc();
         let (breakpoint, watchpoints) = debug_points(pc);
         if breakpoint {
@@ -344,6 +589,52 @@ impl Cpu {
             second = Some(bus.fetch(next)?);
         }
         fetch_sample.finish();
+        let kind = self.kind;
+        let decode = || match cache {
+            Some(cache) => cache.get(first, second),
+            None => decode_opcode(first, second, kind),
+        };
+        self.execute_fetched(bus, pc, first, second, decode, watchpoints, idle_ticks)
+    }
+
+    /// Wake from WFI/WFE and enter a pending exception before the next
+    /// instruction. Returns true while the core keeps waiting.
+    #[inline(always)]
+    fn take_interrupts(&mut self, bus: &mut Bus, idle_ticks: u64) -> Result<bool, CpuError> {
+        let _interrupt_sample = crate::perf::scope(crate::perf::Area::Interrupts);
+        let pending = bus.pending_exception(self.basepri, (self.xpsr & 0x1ff) as u16);
+        if let Some(event) = self.wait_for_event {
+            if pending.is_none() && !(event && bus.take_event()) {
+                bus.advance_sleep(idle_ticks);
+                return Ok(true);
+            }
+            if event {
+                bus.take_event();
+            }
+            self.wait_for_event = None;
+        }
+        if let Some((vectors, number)) = pending
+            && (number == 2 || (self.faultmask() == 0 && (number == 3 || self.primask() == 0)))
+        {
+            self.enter_exception(bus, vectors, number)?;
+        }
+        Ok(false)
+    }
+
+    /// Execute one fetched instruction at `pc`. `decode` is only called when
+    /// no fast path applies.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn execute_fetched(
+        &mut self,
+        bus: &mut Bus,
+        pc: u32,
+        first: u16,
+        second: Option<u16>,
+        decode: impl FnOnce() -> Option<Instruction>,
+        watchpoints: Option<&Watchpoints>,
+        idle_ticks: u64,
+    ) -> Result<StepOutcome, CpuError> {
         let decode_sample = crate::perf::scope(crate::perf::Area::Decode);
         let unsupported = || CpuError::Unsupported { pc, first, second };
         let next_pc = pc.wrapping_add(if second.is_some() { 4 } else { 2 });
@@ -358,6 +649,25 @@ impl Cpu {
             self.it = next_it;
             bus.instruction_retired();
             return Ok(StepOutcome::Executed);
+        }
+        // Fast-forward `cortex_m::asm::delay` (`subs rN, #1; bne .-2`) at two
+        // core cycles per iteration. Only Z is live here; the last iteration
+        // runs normally. Bounded runs and watchpoints keep exact stepping.
+        if first == 0xd1fd
+            && old_it == 0
+            && idle_ticks > 1
+            && watchpoints.is_none()
+            && self.xpsr & Z == 0
+            && let Ok(previous) = bus.fetch(pc.wrapping_sub(2))
+            && previous & 0xf8ff == 0x3801
+        {
+            let n = usize::from(previous >> 8 & 7);
+            let remaining = u64::from(self.registers[n].saturating_sub(1));
+            if remaining > 0 {
+                let spent = bus.advance_busy(remaining * 2) / 2;
+                self.registers[n] -= spent.clamp(1, remaining) as u32;
+                return Ok(StepOutcome::Executed);
+            }
         }
         // These Thumb encodings can run directly after IT and breakpoint
         // checks. In handler mode, keep the exception-return path for PC
@@ -399,11 +709,7 @@ impl Cpu {
         {
             return Err(CpuError::UndefinedInstruction(pc));
         }
-        let mut instruction = match cache {
-            Some(cache) => cache.get(first, second),
-            None => decode_opcode(first, second, self.kind),
-        }
-        .ok_or_else(unsupported)?;
+        let mut instruction = decode().ok_or_else(unsupported)?;
         if self.it != 0
             && second.is_none()
             && let Instruction::Alu { op, flags, .. } = &mut instruction
@@ -442,7 +748,21 @@ impl Cpu {
             }
             return result;
         }
-        self.execute_transaction(bus, instruction, unsupported, next_pc, next_it)
+        let previous = self.clone();
+        self.registers[15] = next_pc;
+        self.it = next_it;
+        let result = self.execute(bus, pc, instruction, unsupported).and_then(|outcome| {
+            if self.xpsr & 0x1ff != 0 && is_exception_return(self.pc()) {
+                self.return_from_interrupt(bus)?;
+            }
+            Ok(outcome)
+        });
+        if result.is_err() {
+            *self = previous;
+        } else {
+            bus.instruction_retired();
+        }
+        result
     }
 
     // Inspect the entire instruction before any transfer has a side effect.
@@ -566,27 +886,6 @@ impl Cpu {
         }
     }
 
-    #[inline(never)]
-    fn execute_transaction(
-        &mut self,
-        bus: &mut Bus,
-        instruction: Instruction,
-        unsupported: impl Fn() -> CpuError,
-        next_pc: u32,
-        next_it: u8,
-    ) -> Result<StepOutcome, CpuError> {
-        let mut next = self.clone();
-        next.registers[15] = next_pc;
-        next.it = next_it;
-        let outcome = next.execute(bus, self.pc(), instruction, unsupported)?;
-        if next.xpsr & 0x1ff != 0 && is_exception_return(next.pc()) {
-            next.return_from_interrupt(bus)?;
-        }
-        *self = next;
-        bus.instruction_retired();
-        Ok(outcome)
-    }
-
     fn enter_exception(
         &mut self,
         bus: &mut Bus,
@@ -656,6 +955,7 @@ impl Cpu {
     }
 
     fn return_from_interrupt(&mut self, bus: &Bus) -> Result<(), CpuError> {
+        let returning_from_nmi = self.xpsr & 0x1ff == 2;
         let return_address = self.pc();
         let returning_to_handler = return_address & 8 == 0;
         let psp = return_address & 4 != 0;
@@ -689,7 +989,30 @@ impl Cpu {
             ),
         );
         bus.set_active_exception((self.xpsr & 0x1ff) as u16);
+        if !returning_from_nmi {
+            self.exception_masks &= !FAULTMASK;
+        }
         Ok(())
+    }
+
+    fn write_exception_masks(&mut self, mut mask: u32, value: u32) {
+        let active = self.xpsr & 0x1ff;
+        if active == 0 && self.control & 1 != 0 {
+            return;
+        }
+        if matches!(active, 2 | 3) && value & FAULTMASK != 0 {
+            mask &= !FAULTMASK;
+        }
+        self.exception_masks = (self.exception_masks & !mask) | (value & mask);
+    }
+
+    /// The banked SP register that `sp` reads, for native code.
+    fn stack_pointer(&mut self) -> *mut u32 {
+        if self.control & 2 == 0 || self.xpsr & 0x1ff != 0 {
+            &raw mut self.msp
+        } else {
+            &raw mut self.psp
+        }
     }
 
     fn sp(&self) -> u32 {
@@ -1137,8 +1460,15 @@ impl Cpu {
                     6 => 0,
                     8 => self.msp,
                     9 => self.psp,
-                    16 => self.primask,
+                    16 => self.primask(),
                     17 | 18 if self.kind == CpuType::CortexM7 => u32::from(self.basepri),
+                    19 if self.kind == CpuType::CortexM7 => {
+                        if self.xpsr & 0x1ff == 0 && self.control & 1 != 0 {
+                            0
+                        } else {
+                            self.faultmask()
+                        }
+                    }
                     20 => self.control,
                     _ => return Err(unsupported()),
                 };
@@ -1151,7 +1481,7 @@ impl Cpu {
                     5..=7 => {}
                     8 => self.msp = value & !3,
                     9 => self.psp = value & !3,
-                    16 => self.primask = value & 1,
+                    16 => self.write_exception_masks(PRIMASK, value),
                     17 if self.kind == CpuType::CortexM7 => self.basepri = value as u8 & 0xf0,
                     18 if self.kind == CpuType::CortexM7 => {
                         let value = value as u8 & 0xf0;
@@ -1159,11 +1489,16 @@ impl Cpu {
                             self.basepri = value;
                         }
                     }
+                    19 if self.kind == CpuType::CortexM7 => {
+                        self.write_exception_masks(FAULTMASK, (value & 1) << 1);
+                    }
                     20 => self.control = value & if self.kind == CpuType::CortexM7 { 7 } else { 2 },
                     _ => return Err(unsupported()),
                 }
             }
-            Instruction::InterruptMask(masked) => self.primask = u32::from(masked),
+            Instruction::InterruptMask { mask, disabled } => {
+                self.write_exception_masks(u32::from(mask), if disabled { u32::MAX } else { 0 });
+            }
             Instruction::It(state) => {
                 if self.it != 0 {
                     return Err(unsupported());
@@ -1177,7 +1512,10 @@ impl Cpu {
             Instruction::Break(immediate) => return Ok(StepOutcome::Breakpoint(immediate)),
             Instruction::SupervisorCall => {
                 let vectors = bus.vector_base().ok_or_else(&unsupported)?;
-                if self.xpsr & 0x1ff != 0 || self.primask != 0 {
+                if self.faultmask() != 0 {
+                    return Err(self.lock_up((self.xpsr & 0x1ff) as u16, unsupported()));
+                }
+                if self.xpsr & 0x1ff != 0 || self.primask() != 0 {
                     return Err(unsupported());
                 }
                 self.enter_exception(bus, vectors, 11)?;
@@ -1301,6 +1639,12 @@ impl Cpu {
                     Xor | Teq => left ^ right,
                     Orr => left | right,
                     Orn => left | !right,
+                    Pkhbt => (left & 0xffff) | (right & 0xffff_0000),
+                    Pkhtb => (left & 0xffff_0000) | (right & 0xffff),
+                    Uqsub16 => {
+                        (left & 0xffff).saturating_sub(right & 0xffff)
+                            | ((left >> 16).saturating_sub(right >> 16) << 16)
+                    }
                     Bic => left & !right,
                     Mvn => !right,
                     Mul => left.wrapping_mul(right),

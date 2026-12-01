@@ -23,6 +23,8 @@ pub(crate) struct Project {
     pub name: String,
     pub last_opened: u64,
     pub images: [Option<PathBuf>; 4],
+    #[serde(default)]
+    pub sector3: Option<PathBuf>,
     pub boot_rom: bool,
     pub lcd_id: Option<u32>,
     #[serde(default)]
@@ -62,6 +64,7 @@ impl Project {
             name: valid_name(name)?,
             last_opened: now(),
             images: Default::default(),
+            sector3: None,
             boot_rom: false,
             lcd_id: None,
             keyboard_revision: Default::default(),
@@ -260,6 +263,7 @@ mod tests {
         let mut original = Project::import(&root, "First calculator", &bytes).unwrap();
         assert_eq!(original.lcd_id, Some(numworks::LCD_IDS[1]));
         original.keyboard_revision = numworks::KeyboardRevision::Revised;
+        original.sector3 = Some(root.join("sector3.bin"));
         let copy = original.duplicate(&root, "Second calculator").unwrap();
         original.rename("Primary calculator").unwrap();
         calc.debug_engine_mut()
@@ -276,11 +280,10 @@ mod tests {
         assert!(Project::import(&root, "Corrupt session", b"corrupt").is_err());
         let projects = Project::list(&root).unwrap().0;
         assert_eq!(projects.len(), 2);
-        assert!(
-            projects.iter().all(|project| {
-                project.keyboard_revision == numworks::KeyboardRevision::Revised
-            })
-        );
+        assert!(projects.iter().all(|project| {
+            project.keyboard_revision == numworks::KeyboardRevision::Revised
+                && project.sector3 == Some(root.join("sector3.bin"))
+        }));
         copy.delete().unwrap();
         assert_eq!(
             Project::list(&root).unwrap().0[0].name,

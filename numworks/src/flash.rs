@@ -173,6 +173,11 @@ impl SharedNor {
         }
     }
 
+    pub fn load(&self, offset: usize, bytes: &[u8]) {
+        self.state.lock().unwrap().bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        self.content_changed();
+    }
+
     fn content_changed(&self) {
         self.revision.fetch_add(1, Ordering::Release);
     }
@@ -229,6 +234,10 @@ impl Device for MappedNor {
             return Err(SnapshotError("unexpected memory-mapped NOR state".into()));
         }
         Ok(())
+    }
+
+    fn code_revision(&self) -> Option<u64> {
+        Some(self.nor.revision.load(Ordering::Acquire))
     }
 
     fn read(&self, offset: u32) -> u32 {

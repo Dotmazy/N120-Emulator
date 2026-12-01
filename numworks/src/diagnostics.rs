@@ -33,6 +33,10 @@ pub fn exercise(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn 
         .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let images = Firmware {
         internal: crate::read_image(&internal, 512 * 1024)?,
+        sector3: std::env::var_os("N120_EXERCISE_SECTOR3")
+            .map(|path| crate::read_image(Path::new(&path), 128 * 1024))
+            .transpose()?
+            .unwrap_or_default(),
         slot_a: crate::read_image(&external, 8 * 1024 * 1024)?,
         keyboard_revision: match std::env::var("N120_EXERCISE_KEYBOARD").as_deref() {
             Ok("auto") | Err(std::env::VarError::NotPresent) => KeyboardRevision::Auto,

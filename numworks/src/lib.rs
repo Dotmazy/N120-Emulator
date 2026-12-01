@@ -3,6 +3,7 @@
 mod backlight;
 mod board;
 mod crc;
+mod dfuse;
 mod exti;
 mod flash;
 mod keyboard;

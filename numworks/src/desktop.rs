@@ -415,6 +415,7 @@ struct PaceBenchmark {
 #[derive(Clone, Copy)]
 enum FileDialog {
     Firmware(usize),
+    InstallDfu,
     LoadSession,
     SaveSession,
     ExportFlash,
@@ -469,6 +470,7 @@ struct Desktop {
     slot_a: Option<PathBuf>,
     slot_b: Option<PathBuf>,
     rom: Option<PathBuf>,
+    sector3: Option<PathBuf>,
     boot_rom: bool,
     lcd_id: Option<u32>,
     keyboard_revision: KeyboardRevision,
@@ -543,6 +545,7 @@ impl Desktop {
         let result = (|| {
             let images = Firmware {
                 internal: optional_image(self.internal.as_deref(), 512 * 1024)?,
+                sector3: optional_image(self.sector3.as_deref(), 128 * 1024)?,
                 slot_a: optional_image(self.slot_a.as_deref(), 8 * 1024 * 1024)?,
                 slot_b: optional_image(self.slot_b.as_deref(), 4 * 1024 * 1024)?,
                 system_rom: optional_image(self.rom.as_deref(), 128 * 1024)?,
@@ -906,6 +909,7 @@ impl Desktop {
             self.rom.clone(),
         ];
         project.boot_rom = self.boot_rom;
+        project.sector3 = self.sector3.clone();
         project.lcd_id = self.lcd_id;
         project.keyboard_revision = self.keyboard_revision;
         project.respect_backlight = self.respect_backlight;
@@ -1009,6 +1013,7 @@ impl Desktop {
             self.pause_on_lock_up = true;
         }
         [self.internal, self.slot_a, self.slot_b, self.rom] = project.images.clone();
+        self.sector3 = project.sector3.clone();
         self.boot_rom = project.boot_rom;
         self.lcd_id = project.lcd_id;
         self.keyboard_revision = project.keyboard_revision;
@@ -1195,10 +1200,10 @@ impl Desktop {
                     Err(error) => self.session_status = Some(error.to_string()),
                 }
             }
-            if let Some(status) = &self.session_status {
-                ui.label(status);
-            }
         });
+        if let Some(status) = &self.session_status {
+            ui.label(status);
+        }
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
@@ -1209,6 +1214,7 @@ impl Desktop {
             ("External Slot A", &mut self.slot_a),
             ("External Slot B", &mut self.slot_b),
             ("System ROM", &mut self.rom),
+            ("Internal sector 3", &mut self.sector3),
         ]
         .into_iter()
         .enumerate()
@@ -1256,8 +1262,26 @@ impl Desktop {
                     "Revised",
                 );
             });
+        if let Some(calc) = &self.calc {
+            let pcb = calc.pcb_revision().map_or_else(
+                || "blank".into(),
+                |revision| format!("{}.{:02}", revision / 100, revision % 100),
+            );
+            ui.small(format!(
+                "Active keyboard: {:?}; PCB {pcb}",
+                calc.keyboard_revision()
+            ));
+        }
+        ui.small("Hardware selection applies on Load firmware.");
         if ui.button("Load firmware").clicked() {
             self.load();
+        }
+        if ui
+            .add_enabled(self.calc.is_some(), egui::Button::new("Install DfuSe…"))
+            .on_hover_text("Replace the file's addressed Flash bytes in this calculator and pause.")
+            .clicked()
+        {
+            self.file_dialog = Some(FileDialog::InstallDfu);
         }
         self.session_controls(ui);
         ui.separator();
@@ -1788,6 +1812,7 @@ impl Desktop {
         self.with_machine(|app| app.release_inputs());
         let path = match dialog {
             FileDialog::Firmware(_) => select_file(false),
+            FileDialog::InstallDfu => pick_file(false, "DfuSe firmware (*.dfu)\0*.dfu\0\0", "dfu"),
             FileDialog::LoadSession => pick_file(false, SESSION_FILTER, "n120"),
             FileDialog::SaveSession => pick_file(true, SESSION_FILTER, "n120"),
             FileDialog::ExportFlash => select_file(true),
@@ -1803,7 +1828,20 @@ impl Desktop {
                     &mut self.slot_a,
                     &mut self.slot_b,
                     &mut self.rom,
+                    &mut self.sector3,
                 ][index] = Some(path);
+            }
+            FileDialog::InstallDfu => {
+                let bytes = crate::read_image(&path, 16 * 1024 * 1024)?;
+                let mut result = None;
+                self.with_machine(|app| {
+                    result = app.calc.as_mut().map(|calc| calc.install_dfuse(&bytes));
+                });
+                let written = result.ok_or("Load firmware before installing a DfuSe file")??;
+                self.memory = None;
+                self.session_status = Some(format!(
+                    "Installed {written} bytes. Paused; use Hardware Reset to boot the updated Flash."
+                ));
             }
             FileDialog::LoadSession => {
                 let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
@@ -2233,6 +2271,71 @@ fn hit_key(point: Pos2) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_and_artwork_events_reach_both_board_revisions() {
+        for revision in [KeyboardRevision::Original, KeyboardRevision::Revised] {
+            let mut calc = Calculator::boot(&Firmware {
+                internal: vec![0, 0, 5, 36, 9, 0, 0, 8, 0xfe, 0xe7],
+                keyboard_revision: revision,
+                ..Firmware::default()
+            })
+            .unwrap();
+            let bus = calc.debug_engine_mut().bus_mut();
+            bus.write(0x5802_44e0, Width::Word, 0b101).unwrap();
+            bus.write(0x5802_0000, Width::Word, !(2 << 2)).unwrap();
+            let mut desktop = Desktop {
+                calc: Some(calc),
+                ..Desktop::default()
+            };
+            let ctx = egui::Context::default();
+            for pointer in [false, true] {
+                for pressed in [true, false] {
+                    let event = if pointer {
+                        egui::Event::PointerButton {
+                            pos: Pos2::new(277.0, 1120.0),
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        }
+                    } else {
+                        egui::Event::Key {
+                            key: egui::Key::ArrowDown,
+                            physical_key: Some(egui::Key::ArrowDown),
+                            pressed,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }
+                    };
+                    let mut output = ctx.run_pass(
+                        egui::RawInput {
+                            events: vec![event],
+                            focused: true,
+                            ..Default::default()
+                        },
+                        |ctx| desktop.input(ctx, hit_key),
+                    );
+                    output.textures_delta.clear();
+                    let input = desktop
+                        .calc
+                        .as_ref()
+                        .unwrap()
+                        .read_memory(0x5802_0810, Width::Word)
+                        .unwrap();
+                    let pin = if revision == KeyboardRevision::Revised {
+                        11
+                    } else {
+                        3
+                    };
+                    assert_eq!(
+                        input & (1 << pin) == 0,
+                        pressed,
+                        "{revision:?}, pointer={pointer}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn appearance_round_trips_and_applies_an_explicit_theme() {

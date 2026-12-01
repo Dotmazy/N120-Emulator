@@ -1,6 +1,70 @@
 use super::*;
 
 #[test]
+fn timer_compare_wakes_wfi_at_the_deadline_and_rearms_after_session_restore() {
+    for (timer, irq, control) in [
+        (0x4000_0000, 28u32, 1), // TIM2 shares its update and compare IRQ.
+        (0x4000_0000, 28, 3),    // UDIS suppresses updates, not compare interrupts.
+        (0x4001_0000, 27, 1),    // TIM1 has a separate compare IRQ.
+        (0x4001_0400, 46, 1),    // TIM8 also has a separate compare IRQ.
+    ] {
+        let mut image = firmware(&[0xbf30, 0xbf30, 0xbe07], &[]);
+        let vector = ((16 + irq) * 4) as usize;
+        image.internal.resize(0x104, 0);
+        image.internal[vector..vector + 4].copy_from_slice(&(FLASH_BASE + 0x101).to_le_bytes());
+        image.internal[0x100..0x104].copy_from_slice(&[5, 0xbe, 0x70, 0x47]); // BKPT #5; BX LR.
+        let mut calc = Calculator::boot(&image).unwrap();
+        for (address, value) in [
+            (0x5802_4418, 8), // 32 MHz timer input, 64 MHz board time.
+            (0xe000_e100 + (irq / 32) * 4, 1 << (irq % 32)),
+            (timer + 0x28, 31), // 1 MHz counter.
+            (timer + 0x14, 1),
+            (timer + 0x10, 0),
+            (timer + 0x34, 1000),
+            (timer + 0x0c, 2), // CC1IE; no update interrupt.
+            (timer, control),
+        ] {
+            calc.engine
+                .bus_mut()
+                .write(address, Width::Word, value)
+                .unwrap();
+        }
+        calc.step().unwrap(); // WFI
+        let mut calc = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+        calc.set_speed(0);
+        for (compare, expected_cycle) in [(1000, 64_001), (1020, 65_281)] {
+            calc.run(None).unwrap();
+            for _ in 0..16 {
+                if calc.tick().is_none() {
+                    break;
+                }
+            }
+            assert!(matches!(
+                calc.status(),
+                State::Paused(StopReason::Breakpoint(5))
+            ));
+            assert_eq!(calc.cycles(), expected_cycle);
+            assert_eq!(calc.engine.cpu().xpsr() & 0x1ff, 16 + irq);
+            assert_eq!(calc.read_memory(timer + 0x10, Width::Word).unwrap() & 2, 2);
+            calc.engine
+                .bus_mut()
+                .write(timer + 0x10, Width::Word, !2)
+                .unwrap();
+            calc.engine
+                .bus_mut()
+                .write(timer + 0x34, Width::Word, compare + 20)
+                .unwrap();
+            calc.step().unwrap(); // Exception return.
+            calc.step().unwrap(); // WFI again, or the final BKPT #7.
+        }
+        assert!(matches!(
+            calc.status(),
+            State::Paused(StopReason::Breakpoint(7))
+        ));
+    }
+}
+
+#[test]
 fn timer_update_wakes_wfi_at_the_clock_deadline_and_reasserts_until_acknowledged() {
     let mut image = firmware(&[0xbf30, 0xbe07], &[]); // WFI; BKPT #7.
     let irq = 28;
@@ -585,7 +649,8 @@ fn session_restores_running_board_and_resumes_deterministically() {
     bus.write(lcd::BASE, Width::Half, 0x2c).unwrap();
     bus.write(lcd::BASE + lcd::DATA, Width::Half, 0xf800)
         .unwrap();
-    calc.run(Some(300)).unwrap();
+    // More steps than one tick runs, so the session is saved mid-run.
+    calc.run(Some(3000)).unwrap();
     assert!(calc.tick().is_some());
 
     let mut bytes = calc.save_session().unwrap();
@@ -634,7 +699,7 @@ fn session_restores_running_board_and_resumes_deterministically() {
 
     assert_eq!(calc.tick(), None);
     assert_eq!(restored.tick(), None);
-    assert_eq!(restored.engine().executed(), 300);
+    assert_eq!(restored.engine().executed(), 3000);
     assert_eq!(
         restored.save_session().unwrap(),
         calc.save_session().unwrap()
@@ -1163,6 +1228,224 @@ fn gpio_matrix_reports_press_release_and_ghost_connection() {
     assert_eq!(read(&calc) & 6, 4);
     calc.release_keys();
     assert_eq!(read(&calc) & 6, 6);
+}
+
+#[test]
+fn dfuse_installation_replaces_addressed_flash_and_persists_in_sessions() {
+    let mut image = firmware(&[0x2001, 0xbe00], &[]);
+    image.sector3 = vec![0xff; SECTOR3_SIZE];
+    image.sector3[0x1fa00..0x1fa04].copy_from_slice(&(!425u32).to_le_bytes());
+    image.slot_a = vec![0x11, 0x22, 0x33, 0x44, 0xaa];
+    let mut calc = Calculator::boot(&image).unwrap();
+    assert_eq!(calc.engine.bus().fetch(flash::BASE).unwrap(), 0x2211);
+    calc.engine
+        .bus_mut()
+        .write(0x2400_0100, Width::Word, 123)
+        .unwrap();
+    calc.run(None).unwrap();
+    let dfu = crate::dfuse::fixture(&[
+        &[(flash::BASE, &[0x2a, 0x20, 0, 0xbe])],
+        &[
+            (FLASH_BASE + 8, &[0x25, 0x20, 0, 0xbe]),
+            (PCB_REVISION + 0x200, &[1, 2, 3, 4]),
+        ],
+    ]);
+    assert_eq!(calc.install_dfuse(&dfu).unwrap(), 12);
+    assert!(!calc.engine.is_running());
+    let mut restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    for board in [&mut calc, &mut restored] {
+        assert_eq!(board.engine.bus().fetch(flash::BASE).unwrap(), 0x202a);
+        assert_eq!(
+            board.read_memory(flash::BASE + 4, Width::Byte).unwrap(),
+            0xaa
+        );
+        assert_eq!(board.read_memory(0x2400_0100, Width::Word).unwrap(), 123);
+        assert_eq!(
+            board
+                .read_memory(PCB_REVISION + 0x200, Width::Word)
+                .unwrap(),
+            0x0403_0201
+        );
+        assert_eq!(board.pcb_revision(), Some(425));
+        board.hardware_reset(BootMode::Normal).unwrap();
+        board.set_speed(0);
+        board.run(Some(2)).unwrap();
+        while board.tick().is_some() {}
+        assert_eq!(board.engine.cpu().registers()[0], 37);
+    }
+}
+
+#[test]
+fn invalid_dfuse_leaves_flash_and_execution_unchanged() {
+    let mut calc = Calculator::boot(&firmware(&[0x2001, 0xe7fe], &[])).unwrap();
+    calc.run(None).unwrap();
+    for (address, data) in [
+        (0x2400_0000, &[1u8][..]),
+        (0x0807_ffff, &[1, 2][..]),
+        (0x907f_ffff, &[1, 2][..]),
+        (u32::MAX, &[1, 2][..]),
+        (FLASH_BASE + 9, &[1][..]),
+    ] {
+        let dfu = crate::dfuse::fixture(&[&[
+            (FLASH_BASE + 8, &[0x2a, 0x20]),
+            (flash::BASE, &[0xaa]),
+            (address, data),
+        ]]);
+        assert!(calc.install_dfuse(&dfu).is_err(), "{address:#010x}");
+        assert!(calc.engine.is_running());
+        assert_eq!(
+            calc.read_memory(FLASH_BASE + 8, Width::Half).unwrap(),
+            0x2001
+        );
+        assert_eq!(calc.read_memory(flash::BASE, Width::Byte).unwrap(), 0xff);
+    }
+    let mut dfu = crate::dfuse::fixture(&[&[(FLASH_BASE + 8, &[0x2a, 0x20])]]);
+    *dfu.last_mut().unwrap() ^= 1;
+    assert!(calc.install_dfuse(&dfu).is_err());
+    assert!(calc.engine.is_running());
+    assert_eq!(
+        calc.read_memory(FLASH_BASE + 8, Width::Half).unwrap(),
+        0x2001
+    );
+}
+
+#[test]
+#[ignore = "requires local DfuSe files listed in N120_DFUSE_FIXTURES"]
+fn local_dfuse_files_install_exact_bytes_and_restore_from_sessions() {
+    let paths = std::env::var_os("N120_DFUSE_FIXTURES").expect("set N120_DFUSE_FIXTURES");
+    for path in std::env::split_paths(&paths) {
+        let bytes = std::fs::read(&path).unwrap();
+        let elements = crate::dfuse::elements(&bytes).unwrap();
+        let mut calc = Calculator::boot(&firmware(&[0xbe00], &[])).unwrap();
+        let written = calc.install_dfuse(&bytes).unwrap();
+        assert_eq!(
+            written,
+            elements.iter().map(|(_, data)| data.len()).sum::<usize>()
+        );
+        let restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+        for board in [&calc, &restored] {
+            for &(address, data) in &elements {
+                for (offset, &byte) in data.iter().enumerate() {
+                    assert_eq!(
+                        board
+                            .read_memory(address + offset as u32, Width::Byte)
+                            .unwrap(),
+                        u32::from(byte)
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "{}: {written} bytes in {} elements installed and restored",
+            path.display(),
+            elements.len()
+        );
+    }
+}
+
+#[test]
+fn sector3_revision_selects_matching_hardware_and_survives_reset_and_restore() {
+    for (encoded, expected) in [
+        (u32::MAX, KeyboardRevision::Original),
+        (0, KeyboardRevision::Original),
+        (!415u32, KeyboardRevision::Original),
+        (!419u32, KeyboardRevision::Original),
+        (!420u32, KeyboardRevision::Revised),
+        (!425u32, KeyboardRevision::Revised),
+    ] {
+        let mut image = firmware(&[0xbe00], &[]);
+        image.internal.resize(FLASH_SIZE, 0xff);
+        image.internal[0x7fa00..0x7fa04].copy_from_slice(&(!415u32).to_le_bytes());
+        image.sector3 = vec![0xff; SECTOR3_SIZE];
+        image.sector3[0x1fa00..0x1fa04].copy_from_slice(&encoded.to_le_bytes());
+        image.sector3[0x1fa20..0x1fa24].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
+        image.sector3[0x1fc00..0x1fc04].copy_from_slice(&0x0800_812du32.to_le_bytes());
+        let mut calc = Calculator::boot(&image).unwrap();
+        let mut restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+        for board in [&mut calc, &mut restored] {
+            board.hardware_reset(BootMode::Normal).unwrap();
+            assert_eq!(board.keyboard_revision(), expected);
+            assert_eq!(
+                board.pcb_revision(),
+                (encoded != 0 && encoded != u32::MAX).then_some(!encoded)
+            );
+            assert_eq!(
+                board.read_memory(PCB_REVISION, Width::Word).unwrap(),
+                encoded
+            );
+            assert_eq!(
+                board.read_memory(PCB_REVISION + 0x20, Width::Word).unwrap(),
+                0xffff_ff00
+            );
+            assert_eq!(
+                board
+                    .read_memory(PCB_REVISION + 0x200, Width::Word)
+                    .unwrap(),
+                0x0800_812d
+            );
+            let bus = board.engine.bus_mut();
+            bus.write(0x5802_44e0, Width::Word, 0b101).unwrap();
+            bus.write(0x5802_0000, Width::Word, !(2 << 2)).unwrap();
+            board.key(Key::new(2).unwrap(), true);
+            let pin = if expected == KeyboardRevision::Revised {
+                11
+            } else {
+                3
+            };
+            assert_eq!(
+                board.read_memory(0x5802_0810, Width::Word).unwrap() & (1 << pin),
+                0
+            );
+        }
+    }
+    let mut image = firmware(&[0xbe00], &[]);
+    for size in [1, SECTOR3_SIZE - 1, SECTOR3_SIZE + 1] {
+        image.sector3 = vec![0xff; size];
+        assert!(Calculator::boot(&image).is_err());
+    }
+}
+
+#[test]
+fn open_drain_rows_read_the_resolved_matrix_level() {
+    let mut calc = Calculator::boot(&firmware(&[0xbe00], &[])).unwrap();
+    let bus = calc.engine.bus_mut();
+    bus.write(0x5802_44e0, Width::Word, 0b101).unwrap();
+    bus.write(0x5802_0014, Width::Word, 1).unwrap(); // PA0 released; PA1 low.
+    bus.write(0x5802_0004, Width::Word, 3).unwrap(); // Open-drain PA0/PA1.
+    bus.write(0x5802_0000, Width::Word, !0xf | 0b0101).unwrap();
+    for key in [0, 6] {
+        calc.key(Key::new(key).unwrap(), true);
+    }
+    assert_eq!(calc.read_memory(0x5802_0010, Width::Word).unwrap() & 3, 0);
+    calc.release_keys();
+    assert_eq!(calc.read_memory(0x5802_0010, Width::Word).unwrap() & 3, 1);
+}
+
+#[test]
+fn pcb_revision_straps_follow_the_selected_hardware() {
+    for revision in [KeyboardRevision::Original, KeyboardRevision::Revised] {
+        let mut image = firmware(&[0xbe00], &[]);
+        image.keyboard_revision = revision;
+        let mut calc = Calculator::boot(&image).unwrap();
+        let bus = calc.engine.bus_mut();
+        bus.write(0x5802_44e0, Width::Word, 1 << 2).unwrap();
+        // Kutworks samples PC3 and PC11 as inputs with pull-downs on first boot.
+        bus.write(0x5802_0800, Width::Word, !(3 << 6 | 3 << 22))
+            .unwrap();
+        bus.write(0x5802_080c, Width::Word, 2 << 6 | 2 << 22)
+            .unwrap();
+        let input = calc.read_memory(0x5802_0810, Width::Word).unwrap();
+        let expected = if revision == KeyboardRevision::Revised {
+            1 << 11
+        } else {
+            1 << 3
+        };
+        assert_eq!(input & (1 << 3 | 1 << 11), expected, "{revision:?}");
+        assert_eq!(
+            calc.read_memory(FLASH_BASE + 0x7fa00, Width::Word).unwrap(),
+            u32::MAX
+        );
+    }
 }
 
 #[test]

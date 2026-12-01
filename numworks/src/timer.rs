@@ -15,10 +15,13 @@ const EGR: usize = 0x14 / 4;
 const CNT: usize = 0x24 / 4;
 const PSC: usize = 0x28 / 4;
 const ARR: usize = 0x2c / 4;
+const CCR1: usize = 0x34 / 4;
+const CCR4: usize = CCR1 + 3;
 const CR2: usize = 1;
 const SMCR: usize = 2;
 const DIER: usize = 3;
 const UPDATE_FLAG: u32 = 1;
+const COMPARE_FLAGS: u32 = 0x1e;
 const CLOCKED_STATE: &[u8] = b"TIM2";
 
 #[derive(Clone)]
@@ -36,11 +39,17 @@ pub struct TimerInterrupt {
     events: CycleEvents,
     lines: InterruptLines,
     irq: u8,
+    compare_irq: u8,
 }
 
 impl TimerInterrupt {
-    pub fn new(events: CycleEvents, lines: InterruptLines, irq: u8) -> Self {
-        Self { events, lines, irq }
+    pub fn new(events: CycleEvents, lines: InterruptLines, irq: u8, compare_irq: u8) -> Self {
+        Self {
+            events,
+            lines,
+            irq,
+            compare_irq,
+        }
     }
 }
 
@@ -205,7 +214,23 @@ impl Registers {
     }
 
     fn compare(&self, channel: usize) -> u64 {
-        u64::from(self.values[0x34 / 4 + channel])
+        u64::from(self.values[CCR1 + channel])
+    }
+
+    fn increments_to_compare(&self, channel: usize) -> u64 {
+        let period = u64::from(self.period) + 1;
+        let count = u64::from(self.values[CNT]).min(period - 1);
+        let compare = self.compare(channel);
+        let down = self.values[CR1] & 16 != 0;
+        if compare >= period {
+            return if down { count + 1 } else { period - count };
+        }
+        let distance = if down {
+            count + period - compare
+        } else {
+            compare + period - count
+        } % period;
+        if distance == 0 { period } else { distance }
     }
 
     fn output_high(&self, channel: usize) -> bool {
@@ -281,6 +306,12 @@ impl Registers {
             .saturating_add(self.phase);
         let increments = total / divider;
         self.phase = total % divider;
+        for channel in 0..4 {
+            let capture = self.values[0x18 / 4 + channel / 2] >> ((channel % 2) * 8) & 3;
+            if capture == 0 && increments >= self.increments_to_compare(channel) {
+                self.values[SR] |= 2 << channel;
+            }
+        }
         let period = u64::from(self.period) + 1;
         let down = self.values[CR1] & (1 << 4) != 0;
         let count = u64::from(self.values[CNT]).min(period - 1);
@@ -322,23 +353,50 @@ impl Registers {
 impl Device for Timer {
     fn service_cycle_events(&self) {
         let mut regs = self.registers.lock().unwrap();
-        let enabled = regs.values[DIER] & UPDATE_FLAG != 0;
-        let timing = (enabled && regs.values[CR1] & 1 != 0).then(|| {
+        let enabled = regs.values[DIER] & (UPDATE_FLAG | COMPARE_FLAGS);
+        let timing = (enabled != 0 && regs.values[CR1] & 1 != 0).then(|| {
             let (now, source_hz, gated) = self.source(&regs);
             regs.advance(now, source_hz);
             (source_hz, gated)
         });
-        let asserted = enabled && (regs.values[SR] & UPDATE_FLAG != 0);
-        self.interrupt.lines.set_level(self.interrupt.irq, asserted);
+        let pending = enabled & regs.values[SR];
+        let update = pending & UPDATE_FLAG != 0;
+        let compare = pending & COMPARE_FLAGS != 0;
+        self.interrupt.lines.set_level(
+            self.interrupt.irq,
+            update || (compare && self.interrupt.irq == self.interrupt.compare_irq),
+        );
+        if self.interrupt.irq != self.interrupt.compare_irq {
+            self.interrupt
+                .lines
+                .set_level(self.interrupt.compare_irq, compare);
+        }
         let Some((source_hz, gated)) = timing else {
             return;
         };
-        if asserted || regs.values[CR1] & 3 != 1 {
+        if regs.values[CR1] & 1 == 0 {
             return;
         }
-        let source_ticks = regs
-            .input_clock
-            .source_ticks_for(regs.ticks_to_update(), source_hz);
+        let waiting = enabled & !regs.values[SR];
+        let mut ticks = if waiting & UPDATE_FLAG != 0 && regs.values[CR1] & 2 == 0 {
+            regs.ticks_to_update()
+        } else {
+            u64::MAX
+        };
+        for channel in 0..4 {
+            let capture = regs.values[0x18 / 4 + channel / 2] >> ((channel % 2) * 8) & 3;
+            if waiting & (2 << channel) != 0 && capture == 0 {
+                let compare_ticks = regs
+                    .increments_to_compare(channel)
+                    .saturating_mul(u64::from(regs.prescaler) + 1)
+                    .saturating_sub(regs.phase);
+                ticks = ticks.min(compare_ticks).min(regs.ticks_to_update());
+            }
+        }
+        if ticks == u64::MAX {
+            return;
+        }
+        let source_ticks = regs.input_clock.source_ticks_for(ticks, source_hz);
         let deadline = if gated.is_some() {
             self.gate_master.as_ref().and_then(|master| {
                 let master = master.lock().unwrap();
@@ -423,7 +481,7 @@ impl Device for Timer {
                 regs.at = self.source(&regs).0;
             }
             PSC => *register = merged & 0xffff,
-            CNT | ARR => {
+            CNT | ARR | CCR1..=CCR4 => {
                 *register = if self.wide { merged } else { merged & 0xffff };
                 if index == ARR && regs.values[CR1] & 128 == 0 {
                     regs.period = regs.values[ARR];
@@ -436,5 +494,43 @@ impl Device for Timer {
 
     fn reset(&mut self) {
         *self.registers.lock().unwrap() = Registers::new(self.wide);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_flags_follow_each_channel_across_wraps_in_both_directions() {
+        for channel in 0..4 {
+            for (count, compare, down, distance) in [
+                (3, 5, false, 2),
+                (5, 5, false, 10),
+                (8, 2, false, 4),
+                (8, 5, true, 3),
+                (2, 8, true, 4),
+                (8, 99, false, 2),
+                (2, 99, true, 3),
+            ] {
+                let mut regs = Registers::new(false);
+                regs.values[CR1] = 3 | if down { 16 } else { 0 }; // Compare still runs with UDIS.
+                regs.values[ARR] = 9;
+                regs.period = 9;
+                regs.values[CNT] = count;
+                regs.values[CCR1 + channel] = compare;
+                regs.advance(distance - 1, BOARD_CLOCK_HZ);
+                assert_eq!(regs.values[SR] & (2 << channel), 0);
+                regs.advance(distance, BOARD_CLOCK_HZ);
+                assert_ne!(regs.values[SR] & (2 << channel), 0);
+                assert_eq!(regs.values[SR] & UPDATE_FLAG, 0);
+            }
+            let mut regs = Registers::new(false);
+            regs.values[CR1] = 1;
+            regs.values[CCR1 + channel] = 5;
+            regs.values[0x18 / 4 + channel / 2] = 1 << ((channel % 2) * 8); // Input capture.
+            regs.advance(10, BOARD_CLOCK_HZ);
+            assert_eq!(regs.values[SR] & (2 << channel), 0);
+        }
     }
 }

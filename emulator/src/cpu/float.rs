@@ -41,6 +41,13 @@ pub(super) enum FloatInstruction {
         double: bool,
         condition: u8,
     },
+    MinMax {
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+        double: bool,
+        minimum: bool,
+    },
     Core {
         register: usize,
         float: usize,
@@ -122,7 +129,15 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
     let lhs = |double| reg(first, second & 0x80, double);
     let first_op = first & !0x40;
     let offset = u32::from(second & 255) * 4;
-    let instruction = if first & 0xff80 == 0xfe00 && second & 0x50 == 0 {
+    let instruction = if first_op & 0xfff0 == 0xfe80 && second & 0x10 == 0 {
+        MinMax {
+            dst: dst(double)?,
+            lhs: lhs(double)?,
+            rhs: rhs(double)?,
+            double,
+            minimum: second & 0x40 != 0,
+        }
+    } else if first & 0xff80 == 0xfe00 && second & 0x50 == 0 {
         Select {
             dst: dst(double)?,
             lhs: lhs(double)?,
@@ -421,6 +436,69 @@ impl Cpu {
                 };
                 self.set_float_bits(dst, double, self.float_bits(src, double));
             }
+            MinMax {
+                dst,
+                lhs,
+                rhs,
+                double,
+                minimum,
+            } => {
+                let (sign, exponent, fraction) = if double {
+                    (1u64 << 63, 0x7ff0_0000_0000_0000, (1u64 << 52) - 1)
+                } else {
+                    (1u64 << 31, 0x7f80_0000, (1u64 << 23) - 1)
+                };
+                let quiet = (fraction + 1) >> 1;
+                let mut bits = [self.float_bits(lhs, double), self.float_bits(rhs, double)];
+                if self.fpscr & (1 << 24) != 0 {
+                    for operand in &mut bits {
+                        if *operand & exponent == 0 && *operand & fraction != 0 {
+                            *operand &= sign;
+                            self.fpscr |= 1 << 7; // FPSCR.IDC
+                        }
+                    }
+                }
+                let nan = bits.map(|value| value & exponent == exponent && value & fraction != 0);
+                let signaling = [0, 1].map(|index| nan[index] && bits[index] & quiet == 0);
+                let nan_index = signaling
+                    .iter()
+                    .position(|&value| value)
+                    .or_else(|| (nan[0] && nan[1]).then_some(0));
+                if signaling[0] || signaling[1] {
+                    self.fpscr |= 1; // FPSCR.IOC
+                }
+                let result = if let Some(index) = nan_index {
+                    if self.fpscr & (1 << 25) != 0 {
+                        exponent | quiet
+                    } else {
+                        bits[index] | quiet
+                    }
+                } else if nan[0] {
+                    bits[1]
+                } else if nan[1] {
+                    bits[0]
+                } else if bits[0] & !sign == 0 && bits[1] & !sign == 0 {
+                    if minimum {
+                        bits[0] | bits[1]
+                    } else {
+                        bits[0] & bits[1]
+                    }
+                } else {
+                    let values = bits.map(|value| {
+                        if double {
+                            f64::from_bits(value)
+                        } else {
+                            f64::from(f32::from_bits(value as u32))
+                        }
+                    });
+                    if (values[0] < values[1]) == minimum {
+                        bits[0]
+                    } else {
+                        bits[1]
+                    }
+                };
+                self.set_float_bits(dst, double, result);
+            }
             Core {
                 register,
                 float,
@@ -597,5 +675,66 @@ impl Cpu {
                 u64::from((value as f32).to_bits())
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CpuType, Profile};
+
+    #[test]
+    fn minmax_numeric_handles_nan_payloads_signed_zero_and_flush_to_zero() {
+        let mut bus = Bus::new(&Profile::stm32h725vet6()).unwrap();
+        for double in [false, true] {
+            let (sign, exponent, quiet, one) = if double {
+                (1u64 << 63, 0x7ff0_0000_0000_0000, 1 << 51, 1.0f64.to_bits())
+            } else {
+                (
+                    1u64 << 31,
+                    0x7f80_0000,
+                    1 << 22,
+                    u64::from(1.0f32.to_bits()),
+                )
+            };
+            let qnan = exponent | quiet | 0x123;
+            let snan = exponent | 0x456;
+            for (left, right, control, low, high, status) in [
+                (one | sign, one, 0, one | sign, one, 0),
+                (exponent | sign, exponent, 0, exponent | sign, exponent, 0),
+                (0, sign, 0, sign, 0, 0),
+                (sign, 0, 0, sign, 0, 0),
+                (qnan, one, 0, one, one, 0),
+                (one, qnan, 1 << 25, one, one, 0),
+                (snan, one, 0, snan | quiet, snan | quiet, 1),
+                (qnan, snan, 0, snan | quiet, snan | quiet, 1),
+                (qnan, qnan | sign, 0, qnan, qnan, 0),
+                (qnan, qnan, 1 << 25, exponent | quiet, exponent | quiet, 0),
+                (snan, one, 1 << 25, exponent | quiet, exponent | quiet, 1),
+                (2, one, 0, 2, one, 0),
+                (2, one, 1 << 24, 0, one, 1 << 7),
+                (sign | 2, 0, 1 << 24, sign, 0, 1 << 7),
+            ] {
+                for minimum in [false, true] {
+                    let mut cpu = Cpu::new(CpuType::CortexM7);
+                    cpu.fpscr = control;
+                    cpu.set_float_bits(0, double, left);
+                    cpu.set_float_bits(if double { 1 } else { 2 }, double, right);
+                    let second = 0x2001
+                        | if double { 0xb00 } else { 0xa00 }
+                        | if minimum { 0x40 } else { 0 };
+                    let Some(Instruction::Float(instruction)) = decode(0xfe80, second) else {
+                        panic!("missing VMINNM/VMAXNM decoding");
+                    };
+                    cpu.float(instruction, &mut bus, 0).unwrap();
+                    assert_eq!(
+                        cpu.float_bits(if double { 2 } else { 4 }, double),
+                        if minimum { low } else { high }
+                    );
+                    assert_eq!(cpu.fpscr, control | status);
+                    assert_eq!(cpu.xpsr(), 1 << 24);
+                }
+            }
+        }
     }
 }

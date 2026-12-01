@@ -33,6 +33,9 @@ mod tests;
 
 const FLASH_BASE: u32 = 0x0800_0000;
 const FLASH_SIZE: usize = 512 * 1024;
+const SECTOR3_BASE: u32 = FLASH_BASE + 0x60000;
+const SECTOR3_SIZE: usize = 128 * 1024;
+const PCB_REVISION: u32 = FLASH_BASE + 0x7fa00;
 const ROM_BASE: u32 = 0x1ff0_0000;
 const ROM_SIZE: usize = 128 * 1024;
 const FLASH_INTERFACE: u32 = 0x5200_2000;
@@ -69,6 +72,8 @@ impl BootMode {
 #[derive(Default)]
 pub struct Firmware {
     pub internal: Vec<u8>,
+    /// Optional complete sector 3 dump, overlaid at 0x08060000 before boot.
+    pub sector3: Vec<u8>,
     pub slot_a: Vec<u8>,
     pub slot_b: Vec<u8>,
     pub system_rom: Vec<u8>,
@@ -197,6 +202,9 @@ impl Calculator {
         if firmware.system_rom.len() > ROM_SIZE {
             return Err("system ROM exceeds 128 KiB".into());
         }
+        if !firmware.sector3.is_empty() && firmware.sector3.len() != SECTOR3_SIZE {
+            return Err("sector 3 image must contain exactly 128 KiB".into());
+        }
         let (base, image) = if firmware.boot_system_rom {
             if firmware.internal.len() > FLASH_SIZE {
                 return Err("internal Flash image exceeds 512 KiB".into());
@@ -213,6 +221,9 @@ impl Calculator {
         }
         if !firmware.boot_system_rom && !firmware.system_rom.is_empty() {
             engine.bus_mut().load(ROM_BASE, &firmware.system_rom)?;
+        }
+        if !firmware.sector3.is_empty() {
+            engine.bus_mut().load(SECTOR3_BASE, &firmware.sector3)?;
         }
         if firmware.system_rom.len() <= 0x1e800 {
             engine.bus_mut().load(ROM_BASE + 0x1e800, b"N120EMULATOR")?;
@@ -240,11 +251,10 @@ impl Calculator {
         let revised = match firmware.keyboard_revision {
             KeyboardRevision::Original => false,
             KeyboardRevision::Revised => true,
-            KeyboardRevision::Auto => firmware
-                .internal
-                .get(0x7fa00..0x7fa04)
-                .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()))
-                .is_some_and(|value| value != 0 && !value >= 420),
+            KeyboardRevision::Auto => {
+                let encoded = engine.bus().read(PCB_REVISION, Width::Word)?;
+                encoded != 0 && !encoded >= 420
+            }
         };
         let keyboard = Arc::new(Mutex::new(Matrix::new(revised)));
         let lcd = Arc::new(Mutex::new(Lcd::new(lcd_id)));
@@ -268,17 +278,17 @@ impl Calculator {
         bus.map_device("EXTI", 0x5800_0000, 0x400, ExtiBus(exti.clone()))?;
         let rtc = Rtc::new(clock.clone());
         let events = bus.cycle_events();
-        let timer = |wide, apb2, irq| {
+        let timer = |wide, apb2, irq, compare_irq| {
             Timer::new(
                 clock.clone(),
                 wide,
                 apb2,
-                TimerInterrupt::new(events.clone(), lines.clone(), irq),
+                TimerInterrupt::new(events.clone(), lines.clone(), irq, compare_irq),
             )
         };
-        let timer1 = timer(false, true, 25);
-        let timer3 = timer(false, false, 29).with_gate_master(&timer1);
-        let timer8 = timer(false, true, 44);
+        let timer1 = timer(false, true, 25, 27);
+        let timer3 = timer(false, false, 29, 29).with_gate_master(&timer1);
+        let timer8 = timer(false, true, 44, 46);
         let mut timers = vec![timer1.clone(), timer3.clone(), timer8.clone()];
         bus.map_timed_device("TIM1", 0x4001_0000, 0x400, timer1)?;
         bus.map_timed_device("TIM3", 0x4000_0400, 0x400, timer3.clone())?;
@@ -288,7 +298,7 @@ impl Calculator {
             ("TIM4", 0x4000_0800, 30),
             ("TIM6", 0x4000_1000, 54),
         ] {
-            let timer = timer(name == "TIM2", false, irq);
+            let timer = timer(name == "TIM2", false, irq, irq);
             timers.push(timer.clone());
             bus.map_timed_device(name, address, 0x400, timer)?;
         }
@@ -405,6 +415,21 @@ impl Calculator {
         self.boot_mode
     }
 
+    /// PCB version stored inverted in internal Flash sector 3, if provisioned.
+    pub fn pcb_revision(&self) -> Option<u32> {
+        let encoded = self.read_memory(PCB_REVISION, Width::Word).ok()?;
+        (encoded != 0 && encoded != u32::MAX).then_some(!encoded)
+    }
+
+    /// The active physical wiring, including when Auto selected it from sector 3.
+    pub fn keyboard_revision(&self) -> KeyboardRevision {
+        if self.keyboard.lock().unwrap().revised() {
+            KeyboardRevision::Revised
+        } else {
+            KeyboardRevision::Original
+        }
+    }
+
     /// Install a validated system-memory image without replacing the running board.
     pub fn load_system_rom(&mut self, image: &[u8]) -> Result<(), Box<dyn Error>> {
         validate_image(ROM_BASE, ROM_SIZE, image)?;
@@ -413,6 +438,44 @@ impl Calculator {
         self.engine.bus_mut().load(ROM_BASE, &contents)?;
         self.boot_image_sizes[1] = image.len();
         Ok(())
+    }
+
+    /// Replace addressed Flash bytes from a DfuSe file. Validate the whole file
+    /// before pausing or writing; leave the board paused for a hardware reset.
+    pub fn install_dfuse(&mut self, bytes: &[u8]) -> Result<usize, Box<dyn Error>> {
+        let mut elements = crate::dfuse::elements(bytes)?;
+        elements.sort_unstable_by_key(|&(address, _)| address);
+        let mut previous_end = 0;
+        for &(address, data) in &elements {
+            let end = address
+                .checked_add(data.len() as u32)
+                .ok_or("DfuSe address overflow")?;
+            if !(address >= FLASH_BASE && end <= FLASH_BASE + FLASH_SIZE as u32
+                || address >= flash::BASE && end <= flash::BASE + flash::CAPACITY as u32)
+            {
+                return Err(format!(
+                    "DfuSe element at {address:#010x} is outside calculator Flash"
+                )
+                .into());
+            }
+            if address < previous_end {
+                return Err("DfuSe elements overlap".into());
+            }
+            previous_end = end;
+        }
+        self.pause();
+        let mut written = 0;
+        for (address, data) in elements {
+            if address < flash::BASE {
+                self.engine.bus_mut().load(address, data)?;
+                self.boot_image_sizes[0] =
+                    self.boot_image_sizes[0].max((address - FLASH_BASE) as usize + data.len());
+            } else {
+                self.nor.load((address - flash::BASE) as usize, data);
+            }
+            written += data.len();
+        }
+        Ok(written)
     }
 
     pub fn reset_generation(&self) -> u64 {

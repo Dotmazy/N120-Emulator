@@ -7,7 +7,7 @@ use std::{
 };
 
 use crate::{
-    cpu::{Cpu, CpuError, DecodeCache, StepOutcome},
+    cpu::{BlockCache, Cpu, CpuError, DecodeCache, StepOutcome},
     memory::{Bus, BusSnapshot, InstructionClock, WatchpointHit, WatchpointKind, Watchpoints},
     profiles::Profile,
     snapshot::{self, SnapshotError},
@@ -60,6 +60,7 @@ impl fmt::Display for State {
 pub struct Engine {
     cpu: Cpu,
     decode_cache: DecodeCache,
+    blocks: BlockCache,
     bus: Bus,
     vector_base: u32,
     state: State,
@@ -94,6 +95,9 @@ pub struct EngineSnapshot {
 const SNAPSHOT_ID: [u8; 8] = *b"STM32SAV";
 const SNAPSHOT_VERSION: u32 = 1;
 const MAX_CATCH_UP: Duration = Duration::from_millis(12);
+/// Steps per `tick`. Decoded blocks run whole only within one batch, so
+/// larger batches interpret fewer block tails.
+const BATCH: u64 = 2048;
 
 impl EngineSnapshot {
     /// Encode the captured state in the STM32 session format.
@@ -227,6 +231,7 @@ impl Engine {
         Ok(Self {
             cpu: Cpu::new(profile.cpu),
             decode_cache: DecodeCache::new(profile.cpu),
+            blocks: BlockCache::new(profile.cpu),
             bus: Bus::new(profile)?,
             vector_base: profile.vector_base,
             state: State::Paused(StopReason::Reset),
@@ -427,7 +432,7 @@ impl Engine {
             return Err("reset to clear CPU lock-up");
         }
         self.state = State::Paused(StopReason::SingleStep);
-        self.execute::<true>(1, false);
+        self.execute::<true>(1, false, 1);
         if self.bus.take_reset_request() {
             self.state = State::Paused(StopReason::SystemResetRequested);
         }
@@ -453,9 +458,9 @@ impl Engine {
             }
             self.bus
                 .set_sleep_pace_deadline(Some(origin.wrapping_add(virtual_due)));
-            256
+            BATCH
         } else {
-            self.timing.ready(self.speed, 256)
+            self.timing.ready(self.speed, BATCH)
         };
         let result = if self.debug_breakpoints.is_empty() && self.watchpoints.is_empty() {
             self.tick_batch::<false>(batch, virtual_due)
@@ -476,22 +481,25 @@ impl Engine {
         // Group continuous idle waits with no modeled SysTick wake deadline.
         // Bounded probes and single-step keep their existing behavior.
         let idle_ticks = if self.remaining.is_none() { 64 } else { 1 };
-        for _ in 0..batch {
+        let mut left = batch;
+        while left > 0 {
             if !self.is_running() {
                 return None;
             }
+            let mut budget = left.min(self.remaining.unwrap_or(u64::MAX));
             if let Some((clock, multiplier, origin)) = &self.virtual_pacing {
-                let ahead = clock
-                    .ticks()
-                    .wrapping_sub(*origin)
-                    .saturating_sub(virtual_due);
+                let elapsed = clock.ticks().wrapping_sub(*origin);
+                let ahead = elapsed.saturating_sub(virtual_due);
                 if ahead > 0 {
                     let seconds = ahead as f64 / *multiplier / f64::from(self.clock_hz);
                     // Recheck periodically even for extremely slow targets.
                     return Some(Duration::from_secs_f64(seconds.clamp(1e-9, 1.0)));
                 }
+                // Steps retire one tick each, so stop where per-step pacing would.
+                budget = budget.min(virtual_due - elapsed + 1);
             }
-            self.execute::<BREAKPOINTS>(idle_ticks, true);
+            let steps = self.execute::<BREAKPOINTS>(idle_ticks, true, budget);
+            left -= steps;
             if BREAKPOINTS
                 && matches!(
                     self.state,
@@ -500,12 +508,12 @@ impl Engine {
             {
                 return None;
             }
-            self.timing.executed += 1;
+            self.timing.executed += u128::from(steps);
             if self.bus.take_reset_request() {
                 self.state = State::Paused(StopReason::SystemResetRequested);
             }
             if let Some(remaining) = &mut self.remaining {
-                *remaining -= 1;
+                *remaining -= steps;
                 if *remaining == 0 {
                     self.remaining = None;
                     if self.is_running() {
@@ -523,11 +531,18 @@ impl Engine {
         })
     }
 
-    fn execute<const BREAKPOINTS: bool>(&mut self, idle_ticks: u64, check_breakpoints: bool) {
+    /// Run one step, or without debug points up to `budget` steps from a
+    /// decoded block. Returns the steps taken.
+    fn execute<const BREAKPOINTS: bool>(
+        &mut self,
+        idle_ticks: u64,
+        check_breakpoints: bool,
+        budget: u64,
+    ) -> u64 {
         if self.lock_up.is_some() {
             // Peripherals keep their time base while the core is unable to retire instructions.
             self.bus.instruction_retired();
-            return;
+            return 1;
         }
         let skip = if BREAKPOINTS && check_breakpoints {
             self.skip_debug_breakpoint.take()
@@ -537,20 +552,25 @@ impl Engine {
         let breakpoints = &self.debug_breakpoints;
         let watchpoints =
             (BREAKPOINTS && !self.watchpoints.is_empty()).then_some(&self.watchpoints);
-        match self.cpu.step_cached(
-            &mut self.bus,
-            Some(&mut self.decode_cache),
-            idle_ticks,
-            |pc| {
-                (
-                    BREAKPOINTS
-                        && check_breakpoints
-                        && skip != Some(pc)
-                        && breakpoints.contains(&pc),
-                    watchpoints,
-                )
-            },
-        ) {
+        let (result, retired) = if BREAKPOINTS {
+            let result = self.cpu.step_cached(
+                &mut self.bus,
+                Some(&mut self.decode_cache),
+                idle_ticks,
+                |pc| {
+                    (
+                        check_breakpoints && skip != Some(pc) && breakpoints.contains(&pc),
+                        watchpoints,
+                    )
+                },
+            );
+            (result, 0)
+        } else {
+            self.cpu
+                .run_block(&mut self.bus, &mut self.blocks, budget, idle_ticks)
+        };
+        self.executed = self.executed.saturating_add(retired);
+        match result {
             Ok(outcome) => {
                 if matches!(outcome, StepOutcome::Executed | StepOutcome::Breakpoint(_)) {
                     self.executed = self.executed.saturating_add(1);
@@ -576,5 +596,6 @@ impl Engine {
             }
             Err(error) => self.state = State::Faulted(error),
         }
+        retired + 1
     }
 }

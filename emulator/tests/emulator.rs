@@ -8,6 +8,281 @@ use stm32_emulator::{
 const FLASH: u32 = 0x0800_0000;
 
 #[test]
+fn uqsub16_saturates_each_halfword_independently_and_preserves_flags() {
+    let firmware = image(FLASH, 0x2405_0000, &[0xfad0, 0xf151]); // UQSUB16 r1, r0, r1
+    for xpsr in [0xa100_0000, 0xa900_0000] {
+        for (left, right, expected) in [
+            (0x0001_0000, 1, 0x0001_0000),
+            (0x0001_0009, 0x0002_0003, 6),
+            (0xffff_0001, 0x0001_ffff, 0xfffe_0000),
+            (0x1234_5678, 0x1234_5678, 0),
+            (u32::MAX, 0, u32::MAX),
+        ] {
+            let mut engine =
+                Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+            engine.set_debug_register(0, left).unwrap();
+            engine.set_debug_register(1, right).unwrap();
+            engine.set_debug_register(25, xpsr).unwrap();
+            engine.step().unwrap();
+            assert_eq!(engine.cpu().registers()[1], expected);
+            assert_eq!(engine.cpu().registers()[0], left);
+            assert_eq!(engine.cpu().xpsr(), xpsr);
+        }
+    }
+}
+
+#[test]
+fn thumb2_halfword_packing_shifts_both_forms_and_preserves_flags() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xeac5, 0x4101, // PKHBT r1, r5, r1, LSL #16 (LibreCalc UI)
+            0xeac5, 0x0806, // PKHBT r8, r5, r6
+            0xeac5, 0x4926, // PKHTB r9, r5, r6, ASR #16
+            0xeac5, 0x0a26, // PKHTB r10, r5, r6, ASR #32
+            0xeac5, 0x0b67, // PKHTB r11, r5, r7, ASR #1
+            0xeac5, 0x7cc6, // PKHBT r12, r5, r6, LSL #31
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    for (register, value) in [
+        (1, 0x89ab_cdef),
+        (5, 0x1234_5678),
+        (6, 0xfedc_ba99),
+        (7, 0x7fff_1234),
+        (25, 0xa900_0000),
+    ] {
+        engine.set_debug_register(register, value).unwrap();
+    }
+    for (dst, result) in [
+        (1, 0xcdef_5678),
+        (8, 0xfedc_5678),
+        (9, 0x1234_fedc),
+        (10, 0x1234_ffff),
+        (11, 0x1234_891a),
+        (12, 0x8000_5678),
+    ] {
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[dst], result);
+        assert_eq!(engine.cpu().xpsr(), 0xa900_0000);
+    }
+    assert_eq!(
+        engine.cpu().registers()[5..8],
+        [0x1234_5678, 0xfedc_ba99, 0x7fff_1234]
+    );
+}
+
+#[test]
+fn faultmask_reads_writes_and_snapshots_preserve_independent_interrupt_masks() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xb672, // CPSID i
+            0xf382, 0x8813, // MSR FAULTMASK, r2 (LibreCalc boot handoff)
+            0xf3ef, 0x8013, // MRS r0, FAULTMASK
+            0xb662, // CPSIE i
+            0xf3ef, 0x8113, // MRS r1, FAULTMASK
+            0xf383, 0x8813, // MSR FAULTMASK, r3
+            0xf3ef, 0x8413, // MRS r4, FAULTMASK
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(2, 3).unwrap();
+    engine.set_debug_register(3, 2).unwrap();
+    for _ in 0..3 {
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.cpu().registers()[0], 1);
+    assert_eq!(engine.cpu().primask(), 1);
+    let saved = engine.save_state().unwrap();
+    engine.reset().unwrap();
+    assert_eq!(engine.cpu().primask(), 0);
+    assert_eq!(engine.cpu().faultmask(), 0);
+    engine.restore_state(&saved).unwrap();
+    assert_eq!(engine.cpu().faultmask(), 1);
+    for _ in 0..4 {
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.cpu().registers()[1], 1);
+    assert_eq!(engine.cpu().registers()[4], 0);
+    assert_eq!(engine.cpu().primask(), 0);
+    assert_eq!(engine.cpu().xpsr(), 1 << 24);
+}
+
+#[test]
+fn faultmask_blocks_pendsv_but_allows_nmi_and_clears_on_other_exception_returns() {
+    let profile = Profile::stm32h725vet6();
+    let mut firmware = vec![0; 0x11c];
+    for (offset, value) in [
+        (0, 0x2405_0000u32),
+        (4, FLASH + 0x81),
+        (8, FLASH + 0x101),
+        (56, FLASH + 0x111),
+    ] {
+        firmware[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    for (offset, code) in [
+        (
+            0x80,
+            &[
+                0xb672u16, 0xf382, 0x8811, 0xf380, 0x8813, 0xbf00, 0xf381, 0x8813, 0xb662, 0xbf00,
+            ][..],
+        ),
+        (0x100, &[0xf3ef, 0x8413, 0x4770][..]),
+        (0x110, &[0xf380, 0x8813, 0xf3ef, 0x8513, 0x4770][..]),
+    ] {
+        for (index, opcode) in code.iter().enumerate() {
+            firmware[offset + index * 2..offset + index * 2 + 2]
+                .copy_from_slice(&opcode.to_le_bytes());
+        }
+    }
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    engine
+        .bus_mut()
+        .map_cortex_system(profile.cpu, FLASH)
+        .unwrap();
+    engine.set_debug_register(0, 1).unwrap();
+    engine.set_debug_register(2, 0x80).unwrap();
+    for _ in 0..3 {
+        engine.step().unwrap();
+    }
+    let icsr = 0xe000_ed04;
+    engine.bus_mut().write(icsr, Width::Word, 1 << 28).unwrap();
+    engine.step().unwrap(); // PendSV stays pending while masked.
+    assert_eq!(engine.cpu().pc(), FLASH + 0x8c);
+    engine.bus_mut().write(icsr, Width::Word, 1 << 31).unwrap();
+    engine.step().unwrap(); // NMI reads FAULTMASK despite all three masks.
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 2);
+    assert_eq!(engine.cpu().registers()[4], 1);
+    engine.bus_mut().write(icsr, Width::Word, 1 << 31).unwrap();
+    engine.step().unwrap(); // NMI return preserves FAULTMASK.
+    assert_eq!(engine.cpu().faultmask(), 1);
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 0);
+    engine.step().unwrap(); // Re-pended NMI runs after the first handler returns.
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 2);
+    engine.step().unwrap();
+    engine.step().unwrap(); // MSR FAULTMASK, r1 clears it.
+    engine.step().unwrap(); // CPSIE i
+    engine.step().unwrap(); // PendSV sets FAULTMASK.
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 14);
+    engine.step().unwrap(); // MRS r5, FAULTMASK
+    assert_eq!(engine.cpu().registers()[5], 1);
+    engine.step().unwrap(); // PendSV return clears FAULTMASK.
+    assert_eq!(engine.cpu().faultmask(), 0);
+    engine.bus_mut().write(icsr, Width::Word, 1 << 28).unwrap();
+    engine.step().unwrap(); // A second PendSV can run.
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 14);
+}
+
+#[test]
+fn cps_can_change_each_exception_mask_without_overwriting_the_other() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[0xb671, 0xb672, 0xb661, 0xb663, 0xb673, 0xb662, 0xb661],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    for (primask, faultmask) in [(0, 1), (1, 1), (1, 0), (0, 0), (1, 1), (0, 1), (0, 0)] {
+        engine.step().unwrap();
+        assert_eq!(
+            (engine.cpu().primask(), engine.cpu().faultmask()),
+            (primask, faultmask)
+        );
+    }
+}
+
+#[test]
+fn unprivileged_thread_cannot_read_or_clear_faultmask() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xb671, // CPSID f
+            0xf380, 0x8814, // MSR CONTROL, r0
+            0xf381, 0x8813, // MSR FAULTMASK, r1
+            0xb661, // CPSIE f
+            0xf3ef, 0x8213, // MRS r2, FAULTMASK
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(0, 1).unwrap();
+    for _ in 0..5 {
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.cpu().faultmask(), 1);
+    assert_eq!(engine.cpu().registers()[2], 0);
+}
+
+#[test]
+fn nmi_and_hardfault_cannot_set_faultmask() {
+    let profile = Profile::stm32h725vet6();
+    let mut firmware = vec![0; 0xa0];
+    for (offset, value) in [
+        (0, 0x2405_0000u32),
+        (4, FLASH + 0x81),
+        (8, FLASH + 0x91),
+        (12, FLASH + 0x91),
+    ] {
+        firmware[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    firmware[0x80..0x82].copy_from_slice(&0xde00u16.to_le_bytes()); // UDF enters HardFault.
+    for (index, opcode) in [0xb671u16, 0xf380, 0x8813, 0xf3ef, 0x8413, 0x4770]
+        .into_iter()
+        .enumerate()
+    {
+        firmware[0x90 + index * 2..0x92 + index * 2].copy_from_slice(&opcode.to_le_bytes());
+    }
+    for exception in [2, 3] {
+        let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+        engine
+            .bus_mut()
+            .map_cortex_system(profile.cpu, FLASH)
+            .unwrap();
+        engine.set_debug_register(0, 1).unwrap();
+        if exception == 2 {
+            engine
+                .bus_mut()
+                .write(0xe000_ed04, Width::Word, 1 << 31)
+                .unwrap();
+        } else {
+            engine.step().unwrap();
+        }
+        for _ in 0..3 {
+            // CPSID f; MSR FAULTMASK, r0; MRS r4, FAULTMASK
+            engine.step().unwrap();
+            assert_eq!(engine.cpu().faultmask(), 0);
+            assert_eq!(engine.cpu().xpsr() & 0x1ff, exception);
+        }
+        assert_eq!(engine.cpu().registers()[4], 0);
+    }
+}
+
+#[test]
+fn synchronous_faults_lock_up_instead_of_entering_hardfault_when_faultmask_is_set() {
+    let profile = Profile::stm32h725vet6();
+    for fault in [0xde00, 0xdf00] {
+        // UDF and SVC
+        let firmware = image(FLASH, 0x2405_0000, &[0xb671, fault]);
+        let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+        engine
+            .bus_mut()
+            .map_cortex_system(profile.cpu, FLASH)
+            .unwrap();
+        engine.step().unwrap();
+        engine.step().unwrap();
+        assert!(matches!(
+            engine.state(),
+            State::Paused(StopReason::CpuLockUp)
+        ));
+        assert_eq!(engine.cpu().pc(), FLASH + 10);
+        assert_eq!(engine.cpu().xpsr() & 0x1ff, 0);
+        assert!(engine.lock_up().is_some());
+    }
+}
+
+#[test]
 fn thumb2_reversals_accept_high_registers_and_preserve_flags() {
     let firmware = image(
         FLASH,
@@ -852,4 +1127,33 @@ fn svc_extended_frame_exposes_float_argument_and_restores_s0() {
     assert_eq!(engine.cpu().registers()[4], 2.5f32.to_bits());
     assert_eq!(engine.cpu().registers()[0], 2.5f32.to_bits());
     assert_eq!(engine.cpu().msp(), stack);
+}
+
+#[test]
+fn delay_loops_fast_forward_while_running_but_single_step_exactly() {
+    // movs r0,#200; subs r0,#1; bne .-2; movs r1,#1; b .
+    let code = [0x20c8, 0x3801, 0xd1fd, 0x2101, 0xe7fe];
+    let profile = Profile::stm32h725vet6();
+    let boot = |engine: &mut Engine| {
+        engine.bus_mut().map_cortex_system(profile.cpu, FLASH).unwrap();
+    };
+    let firmware = image(FLASH, 0x2405_0000, &code);
+
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    boot(&mut engine);
+    let clock = engine.bus().instruction_clock().unwrap();
+    engine.set_speed(0);
+    engine.run(None).unwrap();
+    // One 256-step batch finishes all 400 loop instructions, and guest time
+    // still covers every iteration.
+    engine.tick().unwrap();
+    assert_eq!(engine.cpu().registers()[..2], [0, 1]);
+    assert!(clock.ticks() >= 400, "{}", clock.ticks());
+
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    boot(&mut engine);
+    for _ in 0..5 {
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.cpu().registers()[0], 198);
 }

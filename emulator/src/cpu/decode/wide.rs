@@ -18,6 +18,21 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             src: usize::from(first & 15),
         });
     }
+    if first & 0xfff0 == 0xfad0 && second & 0xf0f0 == 0xf050 {
+        let dst = usize::from((second >> 8) & 15);
+        let lhs = usize::from(first & 15);
+        let rhs = usize::from(second & 15);
+        if matches!(dst, 13 | 15) || matches!(lhs, 13 | 15) || matches!(rhs, 13 | 15) {
+            return None;
+        }
+        return Some(Instruction::Alu {
+            op: Alu::Uqsub16,
+            dst,
+            lhs,
+            rhs: Operand::Reg(rhs),
+            flags: false,
+        });
+    }
     if first & 0xffe0 == 0xfa80 && second & 0xf0c0 == 0xf080 {
         let dst = usize::from((second >> 8) & 15);
         let src = usize::from(second & 15);
@@ -259,6 +274,19 @@ fn data(first: u16, second: u16) -> Option<Instruction> {
         (2, _, _, _) => Orr,
         (3, _, _, _) => Orn,
         (4, _, _, _) => Xor,
+        (6, _, _, false)
+            if first & 0xfff0 == 0xeac0
+                && second & 0x10 == 0
+                && !matches!(lhs, 13 | 15)
+                && !matches!(dst, 13 | 15)
+                && !matches!(second & 15, 13 | 15) =>
+        {
+            if second & 0x20 == 0 {
+                Pkhbt
+            } else {
+                Pkhtb
+            }
+        }
         (8, _, _, _) => Add,
         (10, _, _, _) => Adc,
         (11, _, _, _) => Sbc,

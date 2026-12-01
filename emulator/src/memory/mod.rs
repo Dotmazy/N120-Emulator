@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
     fmt,
+    ops::Range,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -29,6 +30,15 @@ pub enum Width {
 impl Width {
     pub fn bytes(self) -> u32 {
         self as u32
+    }
+
+    /// The width of a 1, 2 or 4 byte access.
+    pub(crate) fn from_bytes(bytes: u32) -> Self {
+        match bytes {
+            1 => Self::Byte,
+            2 => Self::Half,
+            _ => Self::Word,
+        }
     }
 
     pub(crate) fn mask(self) -> u32 {
@@ -71,6 +81,10 @@ pub struct Bus {
     timed_devices: Vec<usize>,
     cycle_events: CycleEvents,
     sleep_pace_deadline: Option<u64>,
+    // Bumped when mappings or devices change, which drops all decoded blocks.
+    code_epoch: u64,
+    // Bumped when host pointers from `fast_page` may no longer be valid.
+    memory_epoch: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -274,6 +288,16 @@ struct Storage {
     size: u32,
     controller: Option<usize>,
     pages: Vec<Option<Box<[u8; PAGE_SIZE]>>>,
+    // Per page: version << 1 | holds decoded code. Writing a code page
+    // clears the flag and bumps the version, invalidating its blocks.
+    code: Vec<u32>,
+}
+
+/// Where a decoded block's bytes come from, for checking it is still current.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodeSource {
+    Page { storage: usize, page: usize },
+    Device(usize),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -308,6 +332,7 @@ impl Storage {
                 while start < end {
                     let within = start % PAGE_SIZE;
                     let count = (end - start).min(PAGE_SIZE - within);
+                    self.touch(start / PAGE_SIZE);
                     let page = &mut self.pages[start / PAGE_SIZE];
                     if count == PAGE_SIZE {
                         *page = None;
@@ -319,6 +344,14 @@ impl Storage {
             }
         }
         Ok(())
+    }
+
+    #[inline(always)]
+    fn touch(&mut self, page: usize) {
+        let code = &mut self.code[page];
+        if *code & 1 != 0 {
+            *code = code.wrapping_add(1);
+        }
     }
 
     fn read(&self, offset: u32) -> u8 {
@@ -355,6 +388,7 @@ impl Storage {
             let page = offset as usize / PAGE_SIZE;
             let within = offset as usize % PAGE_SIZE;
             let count = bytes.len().min(PAGE_SIZE - within);
+            self.touch(page);
             let data = self.pages[page].get_or_insert_with(|| Box::new([self.fill; PAGE_SIZE]));
             data[within..within + count].copy_from_slice(&bytes[..count]);
             bytes = &bytes[count..];
@@ -466,6 +500,10 @@ impl Bus {
         }
         for (region, pages) in self.storage.iter_mut().zip(pages) {
             region.pages = pages;
+            self.memory_epoch += 1;
+            for page in 0..region.code.len() {
+                region.touch(page);
+            }
         }
         if let (Some(clock), Some(cycles)) = (&self.system_cycles, saved.cycles) {
             clock.store(cycles, Ordering::Relaxed);
@@ -490,6 +528,8 @@ impl Bus {
             timed_devices: Vec::new(),
             cycle_events: CycleEvents::new(),
             sleep_pace_deadline: None,
+            code_epoch: 0,
+            memory_epoch: 0,
         };
         let mut backing = HashMap::new();
         for region in &profile.memory {
@@ -505,6 +545,7 @@ impl Bus {
                     size: region.size,
                     controller: None,
                     pages: vec![None; (region.size as usize).div_ceil(PAGE_SIZE)],
+                    code: vec![0; (region.size as usize).div_ceil(PAGE_SIZE)],
                 });
             }
         }
@@ -669,6 +710,34 @@ impl Bus {
         system.pending_exception_at(basepri, current, now)
     }
 
+    /// Board ticks until `pending_exception` could report anything.
+    pub(crate) fn due_in(&self) -> u64 {
+        self.system.as_ref().map_or(u64::MAX, |system| {
+            self.cycle_events
+                .interrupt_check
+                .load(Ordering::Acquire)
+                .saturating_sub(system.ticks())
+        })
+    }
+
+    /// The board clock `instruction_retired` advances, for native code.
+    pub(crate) fn cycles_ptr(&self) -> Option<*mut u64> {
+        self.system_cycles.as_ref().map(|cycles| cycles.as_ptr())
+    }
+
+    /// Whether `pending_exception` could report anything right now.
+    #[inline(always)]
+    pub(crate) fn interrupt_due(&self) -> bool {
+        self.system.as_ref().is_some_and(|system| {
+            system.ticks() >= self.cycle_events.interrupt_check.load(Ordering::Acquire)
+        })
+    }
+
+    /// Whether a system reset is waiting for `take_reset_request`.
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.system.as_ref().is_some_and(system::System::reset_pending)
+    }
+
     pub(crate) fn take_reset_request(&self) -> bool {
         self.system
             .as_ref()
@@ -694,11 +763,11 @@ impl Bus {
     pub(crate) fn undefined_instruction_exception(
         &self,
         active: u16,
-        primask: u32,
+        exception_masks: u32,
         basepri: u8,
     ) -> u16 {
         self.system.as_ref().map_or(3, |system| {
-            system.undefined_instruction_exception(active, primask, basepri)
+            system.undefined_instruction_exception(active, exception_masks, basepri)
         })
     }
 
@@ -706,6 +775,12 @@ impl Bus {
         if let Some(system) = &mut self.system {
             system.advance_sleep(idle_ticks, self.sleep_pace_deadline);
         }
+    }
+
+    pub(crate) fn advance_busy(&mut self, core_cycles: u64) -> u64 {
+        self.system.as_mut().map_or(0, |system| {
+            system.advance_busy(core_cycles, self.sleep_pace_deadline)
+        })
     }
 
     pub(crate) fn set_sleep_pace_deadline(&mut self, deadline: Option<u64>) {
@@ -822,6 +897,8 @@ impl Bus {
             return Err(MemoryError(format!("no mapped device named {name}")));
         };
         self.devices[index] = Box::new(device);
+        self.code_epoch += 1;
+        self.memory_epoch += 1;
         Ok(())
     }
 
@@ -895,6 +972,8 @@ impl Bus {
             )));
         }
         self.mappings.insert(index, mapping);
+        self.code_epoch += 1;
+        self.memory_epoch += 1;
         Ok(())
     }
 
@@ -1020,6 +1099,81 @@ impl Bus {
         Ok((mapping, offset))
     }
 
+    pub(crate) fn code_epoch(&self) -> u64 {
+        self.code_epoch
+    }
+
+    pub(crate) fn memory_epoch(&self) -> u64 {
+        self.memory_epoch
+    }
+
+    /// Host memory for the whole 4 KiB guest page at `address`, when plain
+    /// storage backs it: allocated, mapped page-aligned, and for writes
+    /// writable without a controller and holding no decoded code. Valid
+    /// until `memory_epoch` changes.
+    pub(crate) fn fast_page(&mut self, address: u32, write: bool) -> Option<*mut u8> {
+        let page_start = address & !(PAGE_SIZE as u32 - 1);
+        let (index, offset) = self.locate_index(page_start, PAGE_SIZE as u64).ok()?;
+        let mapping = &self.mappings[index];
+        let access = if write { Access::Write } else { Access::Read };
+        let Target::Storage(storage) = mapping.target else {
+            return None;
+        };
+        let storage = &mut self.storage[storage];
+        let page = offset as usize / PAGE_SIZE;
+        if mapping.permissions & access as u8 == 0
+            || !offset.is_multiple_of(PAGE_SIZE as u32)
+            || (write && (storage.controller.is_some() || storage.code[page] & 1 != 0))
+        {
+            return None;
+        }
+        storage.pages[page].as_mut().map(|data| data.as_mut_ptr())
+    }
+
+    /// Mark the code at `pc` as decoded. Returns its source, current version
+    /// and the address range a block from it must stay within.
+    pub(crate) fn code_source(&mut self, pc: u32) -> Option<(CodeSource, u64, Range<u32>)> {
+        let (mapping, offset) = self.fetch_mapping(pc).ok()?;
+        let mapping_end = mapping.end().min(u64::from(u32::MAX)) as u32;
+        let mapping_start = mapping.base;
+        match mapping.target {
+            Target::Storage(storage) => {
+                let page = offset as usize / PAGE_SIZE;
+                let code = &mut self.storage[storage].code[page];
+                if *code & 1 == 0 {
+                    *code |= 1;
+                    self.memory_epoch += 1;
+                }
+                let page_start = pc - offset % PAGE_SIZE as u32;
+                let page_end = page_start.saturating_add(PAGE_SIZE as u32);
+                Some((
+                    CodeSource::Page { storage, page },
+                    u64::from(*code),
+                    page_start.max(mapping_start)..page_end.min(mapping_end),
+                ))
+            }
+            Target::Device { index, gate: None } => {
+                let revision = self.devices[index].code_revision()?;
+                Some((CodeSource::Device(index), revision, mapping_start..mapping_end))
+            }
+            Target::Device { .. } => None,
+        }
+    }
+
+    /// Whether code decoded at `version` is still current. Device revisions
+    /// only change through controller registers, so `devices` may skip them.
+    #[inline(always)]
+    pub(crate) fn code_valid(&self, source: CodeSource, version: u64, devices: bool) -> bool {
+        match source {
+            CodeSource::Page { storage, page } => {
+                u64::from(self.storage[storage].code[page]) == version
+            }
+            CodeSource::Device(index) => {
+                !devices || self.devices[index].code_revision() == Some(version)
+            }
+        }
+    }
+
     pub fn read(&self, address: u32, width: Width) -> Result<u32, MemoryError> {
         self.read_access(address, width, Access::Read)
     }
@@ -1033,6 +1187,7 @@ impl Bus {
                     let device = &mut self.devices[controller];
                     device.write_storage(offset, width, value & width.mask());
                     if let Some(operation) = device.take_storage_operation() {
+                        self.memory_epoch += 1;
                         self.storage[index].apply(operation)?;
                     }
                 } else {
@@ -1047,6 +1202,7 @@ impl Bus {
                 if let Some(Some(storage)) = self.controlled_storage.get(index)
                     && let Some(operation) = device.take_storage_operation()
                 {
+                    self.memory_epoch += 1;
                     self.storage[*storage].apply(operation)?;
                 }
             }

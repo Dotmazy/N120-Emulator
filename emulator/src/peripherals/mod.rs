@@ -42,6 +42,12 @@ pub trait Device: Send {
         self.reset();
     }
 
+    /// For executable devices: a counter that changes whenever the mapped
+    /// bytes change, so decoded code can be reused. `None` disables reuse.
+    fn code_revision(&self) -> Option<u64> {
+        None
+    }
+
     /// One bus transaction. FIFO devices can override the default word-lane behavior.
     fn read_access(&self, offset: u32, width: Width) -> u32 {
         (self.read(offset & !3) >> ((offset & 3) * 8)) & width.mask()

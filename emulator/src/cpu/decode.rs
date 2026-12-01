@@ -19,6 +19,9 @@ pub(super) enum Alu {
     Cmn,
     Orr,
     Orn,
+    Pkhbt,
+    Pkhtb,
+    Uqsub16,
     Mul,
     Bic,
     Mvn,
@@ -183,7 +186,10 @@ pub(super) enum Instruction {
         src: usize,
         special: u8,
     },
-    InterruptMask(bool),
+    InterruptMask {
+        mask: u8,
+        disabled: bool,
+    },
     It(u8),
     CountLeadingZeros {
         dst: usize,
@@ -373,7 +379,12 @@ fn decode_misc(hw: u16, cpu: CpuType) -> Option<Instruction> {
             }
             Stack { registers, pop }
         }
-        0xb662 | 0xb672 => InterruptMask(hw & 0x10 != 0),
+        0xb661..=0xb663 | 0xb671..=0xb673 if hw & 1 == 0 || cpu == CpuType::CortexM7 => {
+            InterruptMask {
+                mask: ((hw & 1) << 1 | (hw & 2) >> 1) as u8,
+                disabled: hw & 0x10 != 0,
+            }
+        }
         0xba00..=0xbaff => {
             let op = match (hw >> 6) & 3 {
                 0 => Adjust::Rev,

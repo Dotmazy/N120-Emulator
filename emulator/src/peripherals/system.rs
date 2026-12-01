@@ -17,6 +17,7 @@ pub(crate) const SIZE: u32 = 0x1000;
 const PENDSV_SET: u32 = 1 << 28;
 const PENDSV_CLEAR: u32 = 1 << 27;
 const ACTIVE_EXCEPTION: u32 = 0x1ff;
+const NMI_SET: u32 = 1 << 31;
 const CLOCKED_STATE: &[u8] = b"SYST2";
 const LEVEL_STATE: &[u8] = b"SYST3";
 const DWT_STATE: &[u8] = b"DWT2";
@@ -248,6 +249,10 @@ impl System {
         }
     }
 
+    pub(crate) fn reset_pending(&self) -> bool {
+        self.reset_requested.load(Ordering::Relaxed)
+    }
+
     pub(crate) fn take_reset_request(&self) -> bool {
         if !self.reset_requested.load(Ordering::Relaxed) {
             return false;
@@ -287,7 +292,7 @@ impl System {
 
     fn update_interrupt_check(&self, state: &Registers) {
         let pending = state.systick.pending
-            || state.scb[1] & PENDSV_SET != 0
+            || state.scb[1] & (NMI_SET | PENDSV_SET) != 0
             || state
                 .enabled
                 .iter()
@@ -319,6 +324,9 @@ impl System {
         let mut state = self.state.lock().unwrap();
         if now >= state.systick_deadline() {
             state.update_systick(now);
+        }
+        if state.scb[1] & NMI_SET != 0 {
+            return (current != 2).then_some((state.scb[2], 2));
         }
         let mut best = state
             .systick
@@ -373,7 +381,9 @@ impl System {
     pub(crate) fn ack_exception(&self, number: u16) {
         let mut state = self.state.lock().unwrap();
         state.scb[1] = (state.scb[1] & !ACTIVE_EXCEPTION) | u32::from(number);
-        if number == 15 {
+        if number == 2 {
+            state.scb[1] &= !NMI_SET;
+        } else if number == 15 {
             state.systick.pending = false;
         } else if number == 14 {
             state.scb[1] &= !PENDSV_SET;
@@ -409,7 +419,7 @@ impl System {
     pub(crate) fn undefined_instruction_exception(
         &self,
         active: u16,
-        primask: u32,
+        exception_masks: u32,
         basepri: u8,
     ) -> u16 {
         if self.cpu == CpuType::CortexM0 {
@@ -430,7 +440,7 @@ impl System {
             }
             _ => false,
         };
-        if primask == 0
+        if exception_masks == 0
             && (basepri == 0 || priority < basepri)
             && preempts
             && state.scb[0x24 / 4] & (1 << 18) != 0
@@ -466,6 +476,28 @@ impl System {
         let advance = ticks.clamp(1, 32_768).min(due_ticks);
         self.cycles
             .store(now.wrapping_add(advance), Ordering::Relaxed);
+    }
+
+    /// Spend up to `core_cycles` of a busy-wait at once, stopping at the same
+    /// guest deadlines and pacing budget as sleep. Returns core cycles spent.
+    pub(crate) fn advance_busy(&mut self, core_cycles: u64, pace_deadline: Option<u64>) -> u64 {
+        let mut state = self.state.lock().unwrap();
+        let now = self.cycles.load(Ordering::Relaxed);
+        state.update_systick(now);
+        let clock = state.systick_clock;
+        let core_now = clock.now(now);
+        let target = clock.board_deadline(core_now.saturating_add(core_cycles));
+        let deadline = state.systick_deadline().min(self.cycle_events.deadline());
+        let due_ticks =
+            pace_deadline.map_or(u64::MAX, |due| due.wrapping_sub(now).saturating_add(1));
+        let advance = target
+            .saturating_sub(now)
+            .min(deadline.saturating_sub(now))
+            .min(due_ticks)
+            .max(1);
+        let end = now.wrapping_add(advance);
+        self.cycles.store(end, Ordering::Relaxed);
+        (clock.now(end) - core_now).min(core_cycles)
     }
 
     pub(crate) fn pend_irq(&self, irq: u8) {
@@ -639,6 +671,9 @@ impl Device for System {
             }
             0xd08 => state.scb[2] = merge(state.scb[2]) & !0x7f,
             0xd04 => {
+                if value & mask & NMI_SET != 0 {
+                    state.scb[1] |= NMI_SET;
+                }
                 if value & mask & PENDSV_CLEAR != 0 {
                     state.scb[1] &= !PENDSV_SET;
                 }
