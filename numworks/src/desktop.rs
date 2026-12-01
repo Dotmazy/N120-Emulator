@@ -816,15 +816,16 @@ impl Desktop {
                         }
                     }
                 }
-                egui::Event::Text(text)
+                egui::Event::Text(text) => {
                     if !std::mem::take(&mut suppress_bound_text)
                         && !entering_text
                         && !modifiers.ctrl
-                        && !modifiers.command =>
-                {
-                    for character in text.chars() {
-                        self.text.extend(text_keys(character));
-                        self.text.truncate(128);
+                        && !modifiers.command
+                    {
+                        for character in text.chars() {
+                            self.text.extend(text_keys(character));
+                            self.text.truncate(128);
+                        }
                     }
                 }
                 _ => {}
