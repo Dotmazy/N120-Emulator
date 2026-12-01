@@ -1446,6 +1446,11 @@ impl Desktop {
             {
                 calc.set_battery_percent(battery);
             }
+            ui.label(format!(
+                "Battery {:.2} V{}",
+                calc.battery_voltage(),
+                if calc.charger_active() { ", charging" } else { "" }
+            ));
             ui.collapsing("USB", |ui| {
                 let mut power = calc.usb_power();
                 ui.horizontal_wrapped(|ui| {

@@ -764,6 +764,12 @@ impl Calculator {
         self.battery.load(Ordering::Relaxed)
     }
 
+    /// The cell voltage the battery ADC measures, which firmware turns into
+    /// its own percentage.
+    pub fn battery_voltage(&self) -> f32 {
+        battery_volts(self.battery_percent())
+    }
+
     pub fn set_battery_percent(&mut self, percent: u8) {
         self.battery.store(percent.min(100), Ordering::Relaxed);
         self.update_usb_inputs();
@@ -1021,6 +1027,17 @@ impl Device for Control {
     }
 }
 
+/// Cell voltage for a charge level (percent): 0-100% spans the ~3.6-4.2 V the
+/// calculator firmwares treat as empty to full, one percent per 1/166 V as
+/// LibreCalc counts. The half step keeps its truncating millivolt and percent
+/// estimates on the slider value.
+fn battery_volts(percent: u8) -> f32 {
+    3.6 + (f32::from(percent.min(100)) + 0.5) / 166.0
+}
+
+/// The ADC1 input wired to the battery divider on PB0.
+const BATTERY_CHANNEL: u32 = 9;
+
 struct Adc {
     registers: [u32; 256],
     keyboard: Option<Arc<Mutex<Matrix>>>,
@@ -1063,13 +1080,13 @@ impl Device for Adc {
                 *conversion ^= 1;
                 return sample;
             }
-            const PERCENT: [u8; 8] = [0, 5, 10, 20, 40, 60, 80, 100];
-            const VOLTAGE: [f32; 8] = [3.0, 3.4, 3.55, 3.65, 3.75, 3.85, 4.0, 4.2];
-            let percent = self.battery.load(Ordering::Relaxed);
-            let upper = PERCENT.partition_point(|level| *level < percent).max(1);
-            let fraction = f32::from(percent - PERCENT[upper - 1])
-                / f32::from(PERCENT[upper] - PERCENT[upper - 1]);
-            let volts = VOLTAGE[upper - 1] + (VOLTAGE[upper] - VOLTAGE[upper - 1]) * fraction;
+            // Only channel 9 (PB0) carries the battery, through a 2:1 divider
+            // against the 2.5 V VREFBUF. shortcut: other channels read 0 and
+            // results are always 16-bit; model them if firmware needs them.
+            if (self.registers[0x30 / 4] >> 6) & 0x1f != BATTERY_CHANNEL {
+                return 0;
+            }
+            let volts = battery_volts(self.battery.load(Ordering::Relaxed));
             return (volts / 5.0 * 65535.0).round() as u32;
         }
         self.registers[(offset / 4) as usize]
@@ -1081,21 +1098,29 @@ impl Device for Adc {
         match offset {
             0 => *register &= !(value & mask),
             8 => {
-                *register = merged & !(1 << 31);
+                // ADCAL, JADSTP, ADSTP, JADSTART, ADSTART, ADDIS and ADEN
+                // are set-only: writing 0 keeps them, and the ADC clears them
+                // when the operation completes, here at once.
+                const SET_ONLY: u32 = (1 << 31) | 0x3f;
+                let set = value & mask & SET_ONLY;
+                *register = (merged & !SET_ONLY) | (*register & SET_ONLY) | set;
+                *register &= !((1 << 31) | 0x38); // calibration, injected, stops
                 if value & mask & (1 << 28) != 0 {
-                    self.registers[0] |= 1 << 12;
+                    self.registers[0] |= 1 << 12; // LDORDY
                 }
-                if value & mask & 1 != 0 {
-                    self.registers[0] |= 1;
+                if set & 1 != 0 {
+                    self.registers[0] |= 1; // ADRDY
                 }
-                if value & mask & 2 != 0 {
-                    self.registers[2] &= !3;
+                if set & 2 != 0 {
+                    self.registers[2] &= !7;
                     self.registers[0] &= !1;
                 }
-                if value & mask & 4 != 0 {
-                    *self.sample.get_mut().unwrap() = 0;
-                    self.registers[0] |= 12;
+                if set & (4 | 0x10) != 0 {
                     self.registers[2] &= !4;
+                }
+                if set & 4 != 0 && self.registers[2] & 1 != 0 {
+                    *self.sample.get_mut().unwrap() = 0;
+                    self.registers[0] |= 12; // EOC, EOS
                 }
             }
             _ => *register = merged,
