@@ -6,7 +6,7 @@ use numworks::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     error::Error,
     io::Write,
     net::Ipv4Addr,
@@ -16,7 +16,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const ART_SIZE: Vec2 = Vec2::new(1160.0, 2221.0);
@@ -195,8 +195,8 @@ impl Bindings {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DesktopTheme {
-    #[default]
     System,
+    #[default]
     Dark,
     Light,
 }
@@ -208,7 +208,110 @@ impl DesktopTheme {
             Self::Dark => egui::ThemePreference::Dark,
             Self::Light => egui::ThemePreference::Light,
         });
+        desktop_style(ctx);
     }
+}
+
+fn desktop_style(ctx: &egui::Context) {
+    let accent = Color32::from_rgb(89, 158, 255);
+    let mut dark = egui::Visuals::dark();
+    dark.panel_fill = Color32::from_rgb(17, 22, 30);
+    dark.window_fill = Color32::from_rgb(27, 35, 46);
+    dark.faint_bg_color = Color32::from_rgb(30, 39, 51);
+    dark.extreme_bg_color = Color32::from_rgb(13, 18, 25);
+    dark.widgets.active.bg_fill = accent;
+    dark.widgets.hovered.bg_fill = Color32::from_rgb(46, 74, 106);
+    dark.widgets.inactive.corner_radius = 8.into();
+    dark.widgets.hovered.corner_radius = 8.into();
+    dark.widgets.active.corner_radius = 8.into();
+    dark.window_corner_radius = 14.into();
+    dark.selection.bg_fill = accent.gamma_multiply(0.35);
+    ctx.set_visuals_of(egui::Theme::Dark, dark);
+
+    let mut light = egui::Visuals::light();
+    light.panel_fill = Color32::from_rgb(244, 247, 251);
+    light.window_fill = Color32::WHITE;
+    light.faint_bg_color = Color32::from_rgb(230, 236, 244);
+    light.widgets.active.bg_fill = accent;
+    light.widgets.inactive.corner_radius = 8.into();
+    light.widgets.hovered.corner_radius = 8.into();
+    light.widgets.active.corner_radius = 8.into();
+    light.window_corner_radius = 14.into();
+    light.selection.bg_fill = accent.gamma_multiply(0.28);
+    ctx.set_visuals_of(egui::Theme::Light, light);
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            style.spacing.item_spacing = Vec2::new(10.0, 10.0);
+            style.spacing.button_padding = Vec2::new(12.0, 7.0);
+        });
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ToolPanel {
+    #[default]
+    Closed,
+    Project,
+    Display,
+    Connections,
+    Debugger,
+    Diagnostics,
+    Preferences,
+}
+
+impl ToolPanel {
+    const ALL: [(Self, &'static str); 6] = [
+        (Self::Project, "Project"),
+        (Self::Display, "Display & input"),
+        (Self::Connections, "Connections"),
+        (Self::Debugger, "Debugger"),
+        (Self::Diagnostics, "Diagnostics"),
+        (Self::Preferences, "Preferences"),
+    ];
+
+    fn title(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find_map(|(panel, title)| (*panel == self).then_some(*title))
+            .unwrap_or("")
+    }
+}
+
+#[derive(Clone)]
+enum ProjectDialog {
+    Create,
+    Rename(PathBuf),
+    Duplicate(PathBuf),
+    Delete(PathBuf),
+}
+
+enum LibraryAction {
+    Open(PathBuf),
+    Create,
+    Rename(PathBuf),
+    Duplicate(PathBuf),
+    Delete(PathBuf),
+    Import,
+    ImportLegacy,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MachineView {
+    loaded: bool,
+    running: bool,
+    clock_hz: u32,
+    lcd_transfers: u64,
+    cycles: u64,
+    backlight_fraction: f32,
+    backlight_on: bool,
+    led: [f32; 3],
+}
+
+enum WorkspaceCommand {
+    Shortcut(Binding),
+    RestartCpu,
+    Speed(Option<f64>),
+    SaveProject,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,7 +324,7 @@ struct Appearance {
 impl Default for Appearance {
     fn default() -> Self {
         Self {
-            theme: DesktopTheme::System,
+            theme: DesktopTheme::Dark,
             smooth_lcd: true,
         }
     }
@@ -275,19 +378,35 @@ pub fn open(
         deadline: Instant::now() + Duration::from_secs(45),
         render_count: 0,
         boot_firmware: internal.is_some(),
+        screenshot_requested: false,
+        screenshot_done: Arc::new(AtomicBool::new(false)),
     });
     let app_smoke = smoke.clone();
+    let smoke_size = smoke_test
+        .then(|| std::env::var("N120_SMOKE_SIZE").ok())
+        .flatten()
+        .and_then(|value| {
+            let (width, height) = value.split_once('x')?;
+            Some([width.parse::<f32>().ok()?, height.parse::<f32>().ok()?])
+        });
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("io.github.Dotmazy.N120Emulator")
-            .with_inner_size([810.0, 780.0])
-            .with_min_inner_size([600.0, 650.0]),
+            .with_inner_size(smoke_size.unwrap_or([1280.0, 840.0]))
+            .with_min_inner_size([900.0, 640.0]),
         ..Default::default()
     };
     eframe::run_native(
         "N120 Calculator Emulator",
         options,
         Box::new(move |creation| {
+            if smoke_test
+                && let Ok(scale) = std::env::var("N120_SMOKE_SCALE")
+                && let Ok(scale) = scale.parse::<f32>()
+                && (1.0..=2.0).contains(&scale)
+            {
+                creation.egui_ctx.set_pixels_per_point(scale);
+            }
             let art = image::load_from_memory_with_format(
                 include_bytes!("../assets/calculator.png"),
                 image::ImageFormat::Png,
@@ -320,8 +439,10 @@ pub fn open(
                 host_start: Some(Instant::now()),
                 benchmark: benchmark.then(PaceBenchmark::default),
                 project_root: library.then(|| data_path("projects")).flatten(),
+                device_zoom: 1.0,
                 ..Desktop::default()
             };
+            app.appearance.theme.apply(&creation.egui_ctx);
             if library {
                 if let Some(path) = settings_path("updates.json") {
                     app.updates.settings = updates::Settings::load(&path);
@@ -358,6 +479,21 @@ pub fn open(
                     app.refresh_projects();
                 }
             }
+            if smoke_test && std::env::var("N120_SMOKE_THEME").is_ok_and(|theme| theme == "light") {
+                app.appearance.theme = DesktopTheme::Light;
+                app.appearance.theme.apply(&creation.egui_ctx);
+            }
+            if smoke_test && let Ok(panel) = std::env::var("N120_SMOKE_PANEL") {
+                app.tool_panel = match panel.as_str() {
+                    "project" => ToolPanel::Project,
+                    "display" => ToolPanel::Display,
+                    "connections" => ToolPanel::Connections,
+                    "debugger" => ToolPanel::Debugger,
+                    "diagnostics" => ToolPanel::Diagnostics,
+                    "preferences" => ToolPanel::Preferences,
+                    _ => ToolPanel::Closed,
+                };
+            }
             if app.smoke.as_ref().is_some_and(|smoke| smoke.boot_firmware) {
                 let error = app
                     .error
@@ -366,8 +502,10 @@ pub fn open(
                 let calc = app.calc.as_mut().ok_or(error)?;
                 if let Some(Some(multiplier)) = bench_target {
                     calc.set_virtual_speed(multiplier)?;
+                    app.target_speed = Some(multiplier);
                 } else {
                     calc.set_speed(0);
+                    app.target_speed = None;
                 }
                 calc.run(None)?;
             }
@@ -394,6 +532,8 @@ struct SmokeTest {
     deadline: Instant,
     render_count: u8,
     boot_firmware: bool,
+    screenshot_requested: bool,
+    screenshot_done: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -415,6 +555,7 @@ struct PaceBenchmark {
 #[derive(Clone, Copy)]
 enum FileDialog {
     Firmware(usize),
+    ImportProject,
     InstallDfu,
     LoadSession,
     SaveSession,
@@ -489,9 +630,16 @@ struct Desktop {
     library_open: bool,
     projects: Vec<Project>,
     project_warnings: Vec<String>,
-    selected_project: Option<PathBuf>,
+    project_saved: HashSet<PathBuf>,
+    project_search: String,
+    project_dialog: Option<ProjectDialog>,
     project_name: String,
-    confirm_delete: Option<PathBuf>,
+    tool_panel: ToolPanel,
+    device_zoom: f32,
+    device_body: Option<(Rect, f32)>,
+    lcd_render_size: Vec2,
+    view: MachineView,
+    workspace_commands: Vec<WorkspaceCommand>,
     last_project_save: Option<Instant>,
     periodic_save_job: Option<JoinHandle<Result<(), String>>>,
     project_preferences_dirty: bool,
@@ -665,16 +813,15 @@ impl Desktop {
                         }
                     }
                 }
-                egui::Event::Text(text) => {
+                egui::Event::Text(text)
                     if !std::mem::take(&mut suppress_bound_text)
                         && !entering_text
                         && !modifiers.ctrl
-                        && !modifiers.command
-                    {
-                        for character in text.chars() {
-                            self.text.extend(text_keys(character));
-                            self.text.truncate(128);
-                        }
+                        && !modifiers.command =>
+                {
+                    for character in text.chars() {
+                        self.text.extend(text_keys(character));
+                        self.text.truncate(128);
                     }
                 }
                 _ => {}
@@ -760,7 +907,8 @@ impl Desktop {
     }
 
     fn binding_settings(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Key bindings", |ui| {
+        ui.group(|ui| {
+            ui.heading("Key bindings");
             egui::ComboBox::from_id_salt("binding_key")
                 .selected_text(
                     self.binding_key
@@ -1022,6 +1170,9 @@ impl Desktop {
         self.statistics = project.statistics;
         self.frame = None;
         self.guest_lcd_visible = false;
+        self.device_body = None;
+        self.device_zoom = 1.0;
+        self.tool_panel = ToolPanel::Closed;
         self.session_status = None;
         self.project_preferences_dirty = false;
         self.last_project_save = Some(Instant::now());
@@ -1041,6 +1192,11 @@ impl Desktop {
         };
         match Project::list(root) {
             Ok((projects, warnings)) => {
+                self.project_saved = projects
+                    .iter()
+                    .filter(|project| project.session().is_file())
+                    .map(|project| project.directory.clone())
+                    .collect();
                 self.projects = projects;
                 self.project_warnings = warnings;
             }
@@ -1049,130 +1205,379 @@ impl Desktop {
     }
 
     fn draw_library(&mut self, ui: &mut egui::Ui) {
-        ui.heading("NumWorks projects");
-        if self.projects.is_empty() {
-            ui.label("Create a project for your firmware, or import a saved session.");
-        }
-        let Some(root) = self.project_root.clone() else {
-            if let Some(error) = &self.error {
-                ui.label(error);
-            }
-            return;
+        let background = if ui.visuals().dark_mode {
+            Color32::from_rgb(17, 22, 30)
+        } else {
+            Color32::from_rgb(244, 247, 251)
         };
-        let selected = self
+        ui.painter().rect_filled(ui.max_rect(), 0, background);
+        egui::Frame::new()
+            .inner_margin(egui::Margin::symmetric(30, 20))
+            .show(ui, |ui| {
+                self.draw_library_content(ui);
+            });
+    }
+
+    fn draw_library_content(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        ui.add_space(12.0);
+        if ui.available_width() < 950.0 {
+            ui.vertical(|ui| {
+                library_title(ui);
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| self.library_header_actions(ui, &mut action));
+            });
+        } else {
+            ui.horizontal(|ui| {
+                library_title(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.library_header_actions(ui, &mut action);
+                });
+            });
+        }
+        ui.add_space(18.0);
+        ui.add_sized(
+            [ui.available_width().min(360.0), 34.0],
+            egui::TextEdit::singleline(&mut self.project_search).hint_text("Search projects"),
+        );
+        ui.add_space(12.0);
+        let query = self.project_search.trim().to_lowercase();
+        let visible: Vec<_> = self
             .projects
             .iter()
-            .find(|project| Some(&project.directory) == self.selected_project.as_ref())
-            .cloned();
-        let mut open = None;
-        egui::ScrollArea::vertical()
-            .max_height(400.0)
-            .show(ui, |ui| {
-                for project in &self.projects {
-                    let row = ui.selectable_label(
-                        Some(&project.directory) == self.selected_project.as_ref(),
-                        &project.name,
+            .filter(|project| project.name.to_lowercase().contains(&query))
+            .cloned()
+            .collect();
+        ui.label(
+            egui::RichText::new(format!("RECENT PROJECTS  ·  {}", visible.len()))
+                .strong()
+                .weak(),
+        );
+        ui.add_space(4.0);
+        if visible.is_empty() {
+            egui::Frame::group(ui.style())
+                .inner_margin(24)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width().max(300.0));
+                    ui.label(
+                        egui::RichText::new(if self.projects.is_empty() {
+                            "Your library is ready"
+                        } else {
+                            "No projects found"
+                        })
+                        .size(22.0)
+                        .strong(),
                     );
-                    if row.clicked() {
-                        self.selected_project = Some(project.directory.clone());
-                        self.project_name = project.name.clone();
-                    }
-                    if row.double_clicked() {
-                        open = Some(project.clone());
-                    }
-                }
-            });
-        ui.add(egui::TextEdit::singleline(&mut self.project_name).hint_text("Project name"));
-        let result = (|| -> Result<(), Box<dyn Error>> {
-            let mut create = false;
-            let mut import = false;
-            ui.horizontal_wrapped(|ui| {
-                create = ui.button("Create project").clicked();
-                import = ui.button("Import session…").clicked();
-            });
-            if create {
-                open = Some(Project::create(&root, &self.project_name)?);
-            }
-            let legacy = data_path("session.n120").filter(|path| path.is_file());
-            let path = if import {
-                pick_file(false, SESSION_FILTER, "n120")?
-            } else {
-                legacy.filter(|_| ui.button("Import previous automatic session").clicked())
-            };
-            if let Some(path) = path {
-                let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
-                let name = if self.project_name.trim().is_empty() {
-                    path.file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("Imported session")
-                } else {
-                    &self.project_name
-                };
-                open = Some(Project::import(&root, name, &bytes)?);
-            }
-            if let Some(mut project) = selected {
-                let mut rename = false;
-                let mut duplicate = false;
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Open").clicked() {
-                        open = Some(project.clone());
-                    }
-                    rename = ui.button("Rename").clicked();
-                    duplicate = ui.button("Duplicate").clicked();
-                    if ui.button("Delete…").clicked() {
-                        self.confirm_delete = Some(project.directory.clone());
+                    ui.label(if self.projects.is_empty() {
+                        "Create a project for your firmware, or import a saved session."
+                    } else {
+                        "Try another name or clear the search."
+                    });
+                    if self.projects.is_empty() && ui.button("Create your first project").clicked()
+                    {
+                        action = Some(LibraryAction::Create);
                     }
                 });
-                if rename {
+        } else {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                let columns = if ui.available_width() >= 930.0 {
+                    3
+                } else if ui.available_width() >= 590.0 {
+                    2
+                } else {
+                    1
+                };
+                ui.columns(columns, |columns_ui| {
+                    for (index, project) in visible.iter().enumerate() {
+                        let card_ui = &mut columns_ui[index % columns];
+                        let surface = if card_ui.visuals().dark_mode {
+                            Color32::from_rgb(27, 35, 46)
+                        } else {
+                            Color32::WHITE
+                        };
+                        egui::Frame::group(card_ui.style())
+                            .fill(surface)
+                            .corner_radius(14)
+                            .inner_margin(16)
+                            .show(card_ui, |ui| {
+                                ui.set_min_height(160.0);
+                                ui.label(egui::RichText::new(&project.name).size(19.0).strong());
+                                ui.label(
+                                    egui::RichText::new(project_last_opened(project.last_opened))
+                                        .weak(),
+                                );
+                                ui.add_space(4.0);
+                                let firmware = project.images[0]
+                                    .as_ref()
+                                    .and_then(|path| path.file_name())
+                                    .map(|name| name.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| "No internal firmware selected".into());
+                                ui.label(format!("Firmware: {firmware}"));
+                                ui.label(if self.project_saved.contains(&project.directory) {
+                                    "Saved calculator state"
+                                } else {
+                                    "No saved state yet"
+                                });
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("Open project").clicked() {
+                                        action =
+                                            Some(LibraryAction::Open(project.directory.clone()));
+                                    }
+                                    ui.menu_button("More", |ui| {
+                                        if ui.button("Rename…").clicked() {
+                                            action = Some(LibraryAction::Rename(
+                                                project.directory.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button("Duplicate…").clicked() {
+                                            action = Some(LibraryAction::Duplicate(
+                                                project.directory.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Delete…").clicked() {
+                                            action = Some(LibraryAction::Delete(
+                                                project.directory.clone(),
+                                            ));
+                                            ui.close();
+                                        }
+                                    });
+                                });
+                            });
+                        card_ui.add_space(12.0);
+                    }
+                });
+            });
+        }
+        if data_path("session.n120").is_some_and(|path| path.is_file())
+            && ui
+                .small_button("Import previous automatic session")
+                .clicked()
+        {
+            action = Some(LibraryAction::ImportLegacy);
+        }
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        for warning in &self.project_warnings {
+            ui.colored_label(ui.visuals().warn_fg_color, warning);
+        }
+        if let Some(action) = action {
+            self.library_action(action);
+        }
+        self.draw_project_dialog(ui.ctx());
+    }
+
+    fn library_header_actions(&mut self, ui: &mut egui::Ui, action: &mut Option<LibraryAction>) {
+        if ui.button("Preferences").clicked() {
+            self.tool_panel = if self.tool_panel == ToolPanel::Preferences {
+                ToolPanel::Closed
+            } else {
+                ToolPanel::Preferences
+            };
+        }
+        if ui.button("Import session…").clicked() {
+            *action = Some(LibraryAction::Import);
+        }
+        if ui
+            .add(
+                egui::Button::new(egui::RichText::new("+  New project").color(Color32::WHITE))
+                    .fill(Color32::from_rgb(45, 105, 187)),
+            )
+            .clicked()
+        {
+            *action = Some(LibraryAction::Create);
+        }
+    }
+
+    fn library_action(&mut self, action: LibraryAction) {
+        let duplicate = matches!(&action, LibraryAction::Duplicate(_));
+        let rename = matches!(&action, LibraryAction::Rename(_));
+        match action {
+            LibraryAction::Open(path) => {
+                let result = (|| -> Result<(), Box<dyn Error>> {
+                    let project = self
+                        .projects
+                        .iter()
+                        .find(|project| project.directory == path)
+                        .ok_or("Project no longer exists")?
+                        .clone();
+                    self.open_project(project)
+                })();
+                if let Err(error) = result {
+                    self.error = Some(error.to_string());
+                }
+            }
+            LibraryAction::Create => {
+                self.project_name = "New project".into();
+                self.project_dialog = Some(ProjectDialog::Create);
+                self.error = None;
+            }
+            LibraryAction::Rename(path)
+            | LibraryAction::Duplicate(path)
+            | LibraryAction::Delete(path) => {
+                if let Some(project) = self
+                    .projects
+                    .iter()
+                    .find(|project| project.directory == path)
+                {
+                    self.project_name = if duplicate {
+                        format!("{} copy", project.name)
+                    } else {
+                        project.name.clone()
+                    };
+                }
+                self.project_dialog = Some(if rename {
+                    ProjectDialog::Rename(path)
+                } else if duplicate {
+                    ProjectDialog::Duplicate(path)
+                } else {
+                    ProjectDialog::Delete(path)
+                });
+                self.error = None;
+            }
+            LibraryAction::Import => self.file_dialog = Some(FileDialog::ImportProject),
+            LibraryAction::ImportLegacy => {
+                let result = (|| -> Result<(), Box<dyn Error>> {
+                    let root = self
+                        .project_root
+                        .as_ref()
+                        .ok_or("Project directory unavailable")?;
+                    let path = data_path("session.n120").ok_or("Previous session unavailable")?;
+                    let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
+                    let project = Project::import(root, "Previous session", &bytes)?;
+                    self.refresh_projects();
+                    self.open_project(project)
+                })();
+                if let Err(error) = result {
+                    self.error = Some(error.to_string());
+                }
+            }
+        }
+    }
+
+    fn draw_project_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.project_dialog.clone() else {
+            return;
+        };
+        let (title, destructive) = match &dialog {
+            ProjectDialog::Create => ("Create project", false),
+            ProjectDialog::Rename(_) => ("Rename project", false),
+            ProjectDialog::Duplicate(_) => ("Duplicate project", false),
+            ProjectDialog::Delete(_) => ("Delete project", true),
+        };
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut open = true;
+        egui::Window::new(title)
+            .fade_in(false)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                if destructive {
+                    ui.label(format!(
+                        "Delete ‘{}’ and its saved calculator state? This cannot be undone.",
+                        self.project_name
+                    ));
+                } else {
+                    ui.label("Project name");
+                    ui.add_sized(
+                        [ui.available_width(), 34.0],
+                        egui::TextEdit::singleline(&mut self.project_name),
+                    );
+                    confirm = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    let label = if destructive {
+                        "Delete permanently"
+                    } else {
+                        title
+                    };
+                    confirm |= ui
+                        .add(
+                            egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                .fill(if destructive {
+                                    Color32::from_rgb(170, 53, 53)
+                                } else {
+                                    Color32::from_rgb(45, 105, 187)
+                                }),
+                        )
+                        .clicked();
+                });
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+            });
+        if !open || cancel || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.project_dialog = None;
+            return;
+        }
+        if !confirm {
+            return;
+        }
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let root = self
+                .project_root
+                .as_ref()
+                .ok_or("Project directory unavailable")?;
+            match dialog {
+                ProjectDialog::Create => {
+                    let project = Project::create(root, &self.project_name)?;
+                    self.refresh_projects();
+                    self.open_project(project)?;
+                }
+                ProjectDialog::Rename(path) => {
+                    let mut project = self
+                        .projects
+                        .iter()
+                        .find(|project| project.directory == path)
+                        .ok_or("Project no longer exists")?
+                        .clone();
                     project.rename(&self.project_name)?;
                     self.refresh_projects();
                 }
-                if duplicate {
-                    let name = if self.project_name == project.name {
-                        format!("{} copy", project.name)
-                    } else {
-                        self.project_name.clone()
-                    };
-                    let copy = project.duplicate(&root, &name)?;
-                    self.selected_project = Some(copy.directory);
-                    self.project_name = name;
+                ProjectDialog::Duplicate(path) => {
+                    let project = self
+                        .projects
+                        .iter()
+                        .find(|project| project.directory == path)
+                        .ok_or("Project no longer exists")?
+                        .clone();
+                    project.duplicate(root, &self.project_name)?;
                     self.refresh_projects();
                 }
-                if self.confirm_delete.as_ref() == Some(&project.directory) {
-                    ui.label(format!(
-                        "Delete ‘{}’ and its saved calculator state?",
-                        project.name
-                    ));
-                    if ui.button("Delete project permanently").clicked() {
-                        let deleted = project.delete();
-                        self.confirm_delete = None;
-                        self.selected_project = None;
-                        self.refresh_projects();
-                        deleted?;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_delete = None;
-                    }
+                ProjectDialog::Delete(path) => {
+                    let project = self
+                        .projects
+                        .iter()
+                        .find(|project| project.directory == path)
+                        .ok_or("Project no longer exists")?
+                        .clone();
+                    project.delete()?;
+                    self.refresh_projects();
                 }
-            }
-            if let Some(project) = open {
-                self.open_project(project)?;
             }
             Ok(())
         })();
-        if let Err(error) = result {
-            self.error = Some(error.to_string());
-        }
-        if let Some(error) = &self.error {
-            ui.label(error);
-        }
-        for warning in &self.project_warnings {
-            ui.label(warning);
+        match result {
+            Ok(()) => {
+                self.project_dialog = None;
+            }
+            Err(error) => self.error = Some(error.to_string()),
         }
     }
 
     fn session_controls(&mut self, ui: &mut egui::Ui) {
-        ui.collapsing("Sessions", |ui| {
+        ui.group(|ui| {
+            ui.heading("Sessions");
             if ui
                 .add_enabled(self.calc.is_some(), egui::Button::new("Save Session…"))
                 .clicked()
@@ -1207,451 +1612,432 @@ impl Desktop {
     }
 
     fn controls(&mut self, ui: &mut egui::Ui) {
-        let mut action = None;
-        ui.heading("Firmware");
-        for (index, (name, path)) in [
-            ("Internal Flash", &mut self.internal),
-            ("External Slot A", &mut self.slot_a),
-            ("External Slot B", &mut self.slot_b),
-            ("System ROM", &mut self.rom),
-            ("Internal sector 3", &mut self.sector3),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if choose(ui, name, path) {
-                self.file_dialog = Some(FileDialog::Firmware(index));
-            }
-        }
-        egui::ComboBox::from_label("Boot mode")
-            .selected_text(if self.boot_rom {
-                "BOOT0"
-            } else {
-                "Normal Boot"
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.boot_rom, false, "Normal Boot");
-                ui.selectable_value(&mut self.boot_rom, true, "BOOT0");
-            });
-        egui::ComboBox::from_id_salt("lcd_identity")
-            .selected_text(format!(
-                "LCD ID {:06X}",
-                self.lcd_id.unwrap_or(DEFAULT_LCD_ID)
-            ))
-            .show_ui(ui, |ui| {
-                for id in LCD_IDS {
-                    ui.selectable_value(&mut self.lcd_id, Some(id), format!("{id:06X}"));
-                }
-            });
-        egui::ComboBox::from_id_salt("keyboard_revision")
-            .selected_text(match self.keyboard_revision {
-                KeyboardRevision::Auto => "Keyboard: Auto",
-                KeyboardRevision::Original => "Keyboard: Original",
-                KeyboardRevision::Revised => "Keyboard: Revised",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.keyboard_revision, KeyboardRevision::Auto, "Auto");
-                ui.selectable_value(
-                    &mut self.keyboard_revision,
-                    KeyboardRevision::Original,
-                    "Original",
-                );
-                ui.selectable_value(
-                    &mut self.keyboard_revision,
-                    KeyboardRevision::Revised,
-                    "Revised",
-                );
-            });
-        if let Some(calc) = &self.calc {
-            let pcb = calc.pcb_revision().map_or_else(
-                || "blank".into(),
-                |revision| format!("{}.{:02}", revision / 100, revision % 100),
-            );
-            ui.small(format!(
-                "Active keyboard: {:?}; PCB {pcb}",
-                calc.keyboard_revision()
-            ));
-        }
-        ui.small("Hardware selection applies on Load firmware.");
-        if ui.button("Load firmware").clicked() {
-            self.load();
-        }
-        if ui
-            .add_enabled(self.calc.is_some(), egui::Button::new("Install DfuSe…"))
-            .on_hover_text("Replace the file's addressed Flash bytes in this calculator and pause.")
-            .clicked()
-        {
-            self.file_dialog = Some(FileDialog::InstallDfu);
-        }
-        self.session_controls(ui);
-        ui.separator();
-        ui.heading("Emulation");
-        if let Some(calc) = &mut self.calc {
-            let running = calc.engine().is_running();
-            ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!running, egui::Button::new("Run")).clicked() {
-                    self.error = calc.run(None).err().map(String::from);
-                }
-                if ui
-                    .add_enabled(running, egui::Button::new("Pause"))
-                    .clicked()
-                {
-                    calc.pause();
-                }
-                if ui
-                    .add_enabled(!running, egui::Button::new("Step"))
-                    .clicked()
-                {
-                    self.error = calc.step().err().map(String::from);
-                }
-                if ui
-                    .add_enabled(!running, egui::Button::new("Restart CPU"))
-                    .clicked()
-                {
-                    self.error = calc.restart_cpu().err().map(|error| error.to_string());
-                }
-                if ui.button("Hardware Reset").clicked() {
-                    action = Some(Binding::HardwareReset);
-                }
-            });
-            let boot_pin = match calc.boot_mode() {
-                BootMode::Normal => "BOOT0 low",
-                BootMode::Boot0 => "BOOT0 high",
-            };
-            ui.label(format!(
-                "{boot_pin} · Reset vectors {:#010x}",
-                calc.engine().reset_vector_base()
-            ));
-            ui.label(calc.status().to_string());
-            if ui
-                .checkbox(&mut self.pause_on_lock_up, "Pause on CPU lock-up")
-                .changed()
+        if self.tool_panel == ToolPanel::Project {
+            ui.heading("Firmware");
+            for (index, (name, path)) in [
+                ("Internal Flash", &mut self.internal),
+                ("External Slot A", &mut self.slot_a),
+                ("External Slot B", &mut self.slot_b),
+                ("System ROM", &mut self.rom),
+                ("Internal sector 3", &mut self.sector3),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                calc.set_pause_on_lock_up(self.pause_on_lock_up);
-            }
-            if let Some(lock_up) = calc.engine().lock_up() {
-                ui.label(lock_up.to_string());
-            }
-            ui.label("Target virtual speed");
-            let mut apply_speed = false;
-            ui.horizontal_wrapped(|ui| {
-                for preset in ["0.1", "0.5", "1", "2", "10", "100"] {
-                    if ui.button(format!("×{preset}")).clicked() {
-                        self.speed_input = preset.into();
-                        apply_speed = true;
-                    }
+                if choose(ui, name, path) {
+                    self.file_dialog = Some(FileDialog::Firmware(index));
                 }
-                if ui.button("Unlimited").clicked() {
-                    calc.set_speed(0);
-                    self.target_speed = None;
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.speed_input).desired_width(90.0));
-                apply_speed |= ui.button("Apply speed").clicked();
-            });
-            if apply_speed {
-                let result = self
-                    .speed_input
-                    .trim()
-                    .parse::<f64>()
-                    .map_err(|_| "enter a finite speed multiplier greater than zero")
-                    .and_then(|multiplier| {
-                        calc.set_virtual_speed(multiplier)?;
-                        self.target_speed = Some(multiplier);
-                        Ok(())
-                    });
-                self.error = result.err().map(String::from);
             }
-            let nominal_hz = f64::from(calc.engine().clock_hz());
-            let (cycles_per_second, instructions_per_second) = self.measured_speed;
-            ui.label(format!(
-                "Actual ×{:.2} / {} · {:.3} M ticks/s",
-                cycles_per_second / nominal_hz,
-                self.target_speed
-                    .map_or_else(|| "Unlimited".into(), |speed| format!("×{speed}")),
-                cycles_per_second / 1e6
-            ));
-            ui.label(format!(
-                "Virtual time {:.3} s · {:.3} M instructions/s",
-                calc.cycles() as f64 / nominal_hz,
-                instructions_per_second / 1e6
-            ));
-            if let Some(cpu_hz) = calc.core_clock_hz() {
-                ui.label(format!(
-                    "Guest CPU clock {:.3} MHz",
-                    f64::from(cpu_hz) / 1e6
-                ));
-            }
-            if let Some(start) = self.host_start {
-                ui.label(format!(
-                    "Host elapsed {:.3} s",
-                    start.elapsed().as_secs_f64()
-                ));
-            }
-            let cpu = calc.engine().cpu();
-            ui.monospace(format!(
-                "PC   {:08X}\nMSP  {:08X}\nxPSR {:08X}",
-                cpu.pc(),
-                cpu.msp(),
-                cpu.xpsr()
-            ));
-            ui.label(format!(
-                "{} instructions · {} LCD writes",
-                calc.engine().executed(),
-                calc.pixel_writes()
-            ));
-            let (programmed, erases) = calc.flash_activity();
-            ui.label(format!(
-                "NOR: {programmed} programmed bytes · {erases} erases"
-            ));
-            if ui.button("Save external Flash…").clicked() {
-                self.file_dialog = Some(FileDialog::ExportFlash);
-            }
-            if ui.button("Save LCD screenshot…").clicked() {
-                action = Some(Binding::Screenshot);
-            }
-            ui.collapsing("Registers", |ui| {
-                for (index, value) in cpu.registers().iter().enumerate() {
-                    ui.monospace(format!("R{index:02}  {value:08X}"));
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.address)
-                        .hint_text("0x08000000")
-                        .desired_width(100.0),
-                );
-                if ui.button("Read word").clicked() {
-                    let address = stm32_emulator::profiles::parse_number(&self.address);
-                    self.memory = Some(match address {
-                        Ok(address) => match calc.read_memory(address, Width::Word) {
-                            Ok(value) => format!("{value:#010x}"),
-                            Err(error) => error.to_string(),
-                        },
-                        Err(_) => "Enter a valid address".into(),
-                    });
-                }
-            });
-            if let Some(value) = &self.memory {
-                ui.monospace(value);
-            }
-            let mut battery = calc.battery_percent();
-            if ui
-                .add(egui::Slider::new(&mut battery, 0..=100).text("Battery %"))
-                .changed()
-            {
-                calc.set_battery_percent(battery);
-            }
-            ui.collapsing("USB", |ui| {
-                let mut power = calc.usb_power();
-                ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut power, UsbPower::Disconnected, "Disconnected");
-                    ui.selectable_value(&mut power, UsbPower::Charging, "Charging");
-                });
-                if power != calc.usb_power() {
-                    self.usb_power = power;
-                    calc.set_usb_power(power);
-                }
-                if power == UsbPower::Charging || calc.usb_host_attached() {
-                    ui.label(if calc.charger_active() {
-                        "Charger active"
-                    } else {
-                        "Battery full"
-                    });
-                }
-                if let Some(local) = &mut self.local_usb {
-                    if local.disconnecting() {
-                        ui.label("Disconnecting from this PC…");
-                    } else {
-                        match &local.connection {
-                            Some(connection) => {
-                                ui.label(connection.label());
-                            }
-                            None => {
-                                ui.label("Connecting to this PC…");
-                            }
-                        }
-                        if ui.button("Disconnect from this PC").clicked() {
-                            local.disconnect();
-                        }
-                    }
-                } else if let Some(server) = &self.usb_ip {
-                    let (imported, error) = server.status();
-                    ui.label(if imported {
-                        "USB/IP client connected"
-                    } else if calc.usb_host_attached() {
-                        "USB/IP client reading firmware descriptors"
-                    } else {
-                        "Waiting for a USB/IP client"
-                    });
-                    ui.monospace(format!("{} · bus 1-1", server.address));
-                    if let Some(error) = error {
-                        ui.label(error);
-                    }
-                    if ui.button("Stop server").clicked() {
-                        self.usb_ip = None;
-                        calc.usb_host_detach();
-                    }
+            egui::ComboBox::from_label("Boot mode")
+                .selected_text(if self.boot_rom {
+                    "BOOT0"
                 } else {
-                    let running = calc.engine().is_running();
-                    if ui
-                        .add_enabled(running, egui::Button::new("Connect to this PC"))
-                        .clicked()
-                    {
-                        let result = (|| {
-                            let server = UsbIp::start(0).map_err(|error| error.to_string())?;
-                            let local = LocalUsb::start(server.port)?;
-                            self.usb_ip = Some(server);
-                            self.local_usb = Some(local);
-                            Ok(())
-                        })();
-                        self.usb_error = result.err();
+                    "Normal Boot"
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.boot_rom, false, "Normal Boot");
+                    ui.selectable_value(&mut self.boot_rom, true, "BOOT0");
+                });
+            egui::ComboBox::from_id_salt("lcd_identity")
+                .selected_text(format!(
+                    "LCD ID {:06X}",
+                    self.lcd_id.unwrap_or(DEFAULT_LCD_ID)
+                ))
+                .show_ui(ui, |ui| {
+                    for id in LCD_IDS {
+                        ui.selectable_value(&mut self.lcd_id, Some(id), format!("{id:06X}"));
                     }
-                    ui.checkbox(&mut self.usb_lan, "Allow USB/IP clients on the network");
-                    if ui
-                        .add_enabled(running, egui::Button::new("Start server only"))
-                        .clicked()
-                    {
-                        let interface = if self.usb_lan {
-                            Ipv4Addr::UNSPECIFIED
+                });
+            egui::ComboBox::from_id_salt("keyboard_revision")
+                .selected_text(match self.keyboard_revision {
+                    KeyboardRevision::Auto => "Keyboard: Auto",
+                    KeyboardRevision::Original => "Keyboard: Original",
+                    KeyboardRevision::Revised => "Keyboard: Revised",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.keyboard_revision,
+                        KeyboardRevision::Auto,
+                        "Auto",
+                    );
+                    ui.selectable_value(
+                        &mut self.keyboard_revision,
+                        KeyboardRevision::Original,
+                        "Original",
+                    );
+                    ui.selectable_value(
+                        &mut self.keyboard_revision,
+                        KeyboardRevision::Revised,
+                        "Revised",
+                    );
+                });
+            if let Some(calc) = &self.calc {
+                let pcb = calc.pcb_revision().map_or_else(
+                    || "blank".into(),
+                    |revision| format!("{}.{:02}", revision / 100, revision % 100),
+                );
+                ui.small(format!(
+                    "Active keyboard: {:?}; PCB {pcb}",
+                    calc.keyboard_revision()
+                ));
+            }
+            ui.small("Hardware selection applies on Load firmware.");
+            if ui.button("Load firmware").clicked() {
+                self.load();
+            }
+            if ui
+                .add_enabled(self.calc.is_some(), egui::Button::new("Install DfuSe…"))
+                .on_hover_text(
+                    "Replace the file's addressed Flash bytes in this calculator and pause.",
+                )
+                .clicked()
+            {
+                self.file_dialog = Some(FileDialog::InstallDfu);
+            }
+            self.session_controls(ui);
+            if let Some(project) = &mut self.project {
+                ui.separator();
+                ui.heading("Project saving");
+                let changed = ui.checkbox(&mut project.autosave, "Save on exit").changed()
+                    | ui.checkbox(&mut project.periodic_save, "Save every minute")
+                        .changed();
+                if changed {
+                    self.project_preferences_dirty = true;
+                    if let Err(error) = self.write_project_preferences() {
+                        self.session_status = Some(error.to_string());
+                    }
+                }
+            }
+            ui.separator();
+        }
+        if self.tool_panel == ToolPanel::Diagnostics {
+            ui.heading("Emulation");
+        }
+        if let Some(calc) = &mut self.calc {
+            if self.tool_panel == ToolPanel::Diagnostics {
+                let boot_pin = match calc.boot_mode() {
+                    BootMode::Normal => "BOOT0 low",
+                    BootMode::Boot0 => "BOOT0 high",
+                };
+                ui.label(format!(
+                    "{boot_pin} · Reset vectors {:#010x}",
+                    calc.engine().reset_vector_base()
+                ));
+                ui.label(calc.status().to_string());
+                if ui
+                    .checkbox(&mut self.pause_on_lock_up, "Pause on CPU lock-up")
+                    .changed()
+                {
+                    calc.set_pause_on_lock_up(self.pause_on_lock_up);
+                }
+                if let Some(lock_up) = calc.engine().lock_up() {
+                    ui.label(lock_up.to_string());
+                }
+                let nominal_hz = f64::from(calc.engine().clock_hz());
+                let (cycles_per_second, instructions_per_second) = self.measured_speed;
+                ui.label(format!(
+                    "Actual ×{:.2} / {} · {:.3} M ticks/s",
+                    cycles_per_second / nominal_hz,
+                    self.target_speed
+                        .map_or_else(|| "Unlimited".into(), |speed| format!("×{speed}")),
+                    cycles_per_second / 1e6
+                ));
+                ui.label(format!(
+                    "Virtual time {:.3} s · {:.3} M instructions/s",
+                    calc.cycles() as f64 / nominal_hz,
+                    instructions_per_second / 1e6
+                ));
+                if let Some(cpu_hz) = calc.core_clock_hz() {
+                    ui.label(format!(
+                        "Guest CPU clock {:.3} MHz",
+                        f64::from(cpu_hz) / 1e6
+                    ));
+                }
+                if let Some(start) = self.host_start {
+                    ui.label(format!(
+                        "Host elapsed {:.3} s",
+                        start.elapsed().as_secs_f64()
+                    ));
+                }
+                let cpu = calc.engine().cpu();
+                ui.monospace(format!(
+                    "PC   {:08X}\nMSP  {:08X}\nxPSR {:08X}",
+                    cpu.pc(),
+                    cpu.msp(),
+                    cpu.xpsr()
+                ));
+                ui.label(format!(
+                    "{} instructions · {} LCD writes",
+                    calc.engine().executed(),
+                    calc.pixel_writes()
+                ));
+                let (programmed, erases) = calc.flash_activity();
+                ui.label(format!(
+                    "NOR: {programmed} programmed bytes · {erases} erases"
+                ));
+                if ui.button("Save external Flash…").clicked() {
+                    self.file_dialog = Some(FileDialog::ExportFlash);
+                }
+                ui.collapsing("Registers", |ui| {
+                    for (index, value) in cpu.registers().iter().enumerate() {
+                        ui.monospace(format!("R{index:02}  {value:08X}"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.address)
+                            .hint_text("0x08000000")
+                            .desired_width(100.0),
+                    );
+                    if ui.button("Read word").clicked() {
+                        let address = stm32_emulator::profiles::parse_number(&self.address);
+                        self.memory = Some(match address {
+                            Ok(address) => match calc.read_memory(address, Width::Word) {
+                                Ok(value) => format!("{value:#010x}"),
+                                Err(error) => error.to_string(),
+                            },
+                            Err(_) => "Enter a valid address".into(),
+                        });
+                    }
+                });
+                if let Some(value) = &self.memory {
+                    ui.monospace(value);
+                }
+                let mut battery = calc.battery_percent();
+                if ui
+                    .add(egui::Slider::new(&mut battery, 0..=100).text("Battery %"))
+                    .changed()
+                {
+                    calc.set_battery_percent(battery);
+                }
+            }
+            if self.tool_panel == ToolPanel::Connections {
+                ui.group(|ui| {
+                    ui.heading("USB");
+                    let mut power = calc.usb_power();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut power, UsbPower::Disconnected, "Disconnected");
+                        ui.selectable_value(&mut power, UsbPower::Charging, "Charging");
+                    });
+                    if power != calc.usb_power() {
+                        self.usb_power = power;
+                        calc.set_usb_power(power);
+                    }
+                    if power == UsbPower::Charging || calc.usb_host_attached() {
+                        ui.label(if calc.charger_active() {
+                            "Charger active"
                         } else {
-                            Ipv4Addr::LOCALHOST
-                        };
-                        match UsbIp::listen(interface, 3240) {
-                            Ok(server) => {
-                                self.usb_ip = Some(server);
-                                self.usb_error = None;
+                            "Battery full"
+                        });
+                    }
+                    if let Some(local) = &mut self.local_usb {
+                        if local.disconnecting() {
+                            ui.label("Disconnecting from this PC…");
+                        } else {
+                            match &local.connection {
+                                Some(connection) => {
+                                    ui.label(connection.label());
+                                }
+                                None => {
+                                    ui.label("Connecting to this PC…");
+                                }
                             }
-                            Err(error) => {
-                                self.usb_error =
-                                    Some(format!("Could not start USB/IP on port 3240. {error}"))
+                            if ui.button("Disconnect from this PC").clicked() {
+                                local.disconnect();
+                            }
+                        }
+                    } else if let Some(server) = &self.usb_ip {
+                        let (imported, error) = server.status();
+                        ui.label(if imported {
+                            "USB/IP client connected"
+                        } else if calc.usb_host_attached() {
+                            "USB/IP client reading firmware descriptors"
+                        } else {
+                            "Waiting for a USB/IP client"
+                        });
+                        ui.monospace(format!("{} · bus 1-1", server.address));
+                        if let Some(error) = error {
+                            ui.label(error);
+                        }
+                        if ui.button("Stop server").clicked() {
+                            self.usb_ip = None;
+                            calc.usb_host_detach();
+                        }
+                    } else {
+                        let running = calc.engine().is_running();
+                        if ui
+                            .add_enabled(running, egui::Button::new("Connect to this PC"))
+                            .clicked()
+                        {
+                            let result = (|| {
+                                let server = UsbIp::start(0).map_err(|error| error.to_string())?;
+                                let local = LocalUsb::start(server.port)?;
+                                self.usb_ip = Some(server);
+                                self.local_usb = Some(local);
+                                Ok(())
+                            })();
+                            self.usb_error = result.err();
+                        }
+                        ui.checkbox(&mut self.usb_lan, "Allow USB/IP clients on the network");
+                        if ui
+                            .add_enabled(running, egui::Button::new("Start server only"))
+                            .clicked()
+                        {
+                            let interface = if self.usb_lan {
+                                Ipv4Addr::UNSPECIFIED
+                            } else {
+                                Ipv4Addr::LOCALHOST
+                            };
+                            match UsbIp::listen(interface, 3240) {
+                                Ok(server) => {
+                                    self.usb_ip = Some(server);
+                                    self.usb_error = None;
+                                }
+                                Err(error) => {
+                                    self.usb_error = Some(format!(
+                                        "Could not start USB/IP on port 3240. {error}"
+                                    ))
+                                }
                             }
                         }
                     }
-                }
-                if let Some(error) = &self.usb_error {
-                    ui.label(error);
-                    local_usb::setup_ui(ui);
-                }
-            });
-            ui.checkbox(&mut self.respect_backlight, "Respect firmware backlight");
-            if ui.checkbox(&mut self.always_on, "Always-On Display")
+                    if let Some(error) = &self.usb_error {
+                        ui.label(error);
+                        local_usb::setup_ui(ui);
+                    }
+                });
+            }
+            if self.tool_panel == ToolPanel::Display {
+                ui.checkbox(&mut self.respect_backlight, "Respect firmware backlight");
+                if ui.checkbox(&mut self.always_on, "Always-On Display")
                 .on_hover_text("Show retained LCD pixels even while firmware blanks the panel. Guest hardware state is unchanged.")
                 .changed() {
                 self.frame = None;
             }
-            ui.checkbox(&mut self.statistics, "Statistics overlay");
-            ui.collapsing("GDB remote debugging", |ui| {
-                if let Some(gdb) = &self.gdb {
-                    ui.label(if gdb.connected() {
-                        "Debugger connected"
+                ui.checkbox(&mut self.statistics, "Statistics overlay");
+            }
+            if self.tool_panel == ToolPanel::Debugger {
+                ui.group(|ui| {
+                    ui.heading("GDB remote debugging");
+                    if let Some(gdb) = &self.gdb {
+                        ui.label(if gdb.connected() {
+                            "Debugger connected"
+                        } else {
+                            "Waiting for GDB"
+                        });
+                        ui.monospace(gdb.address.to_string());
+                        if let Some(error) = &gdb.error {
+                            ui.label(error);
+                        }
+                        if ui.button("Stop debugger server").clicked() {
+                            calc.debug_engine_mut().clear_debug_points();
+                            calc.pause();
+                            self.gdb = None;
+                        }
                     } else {
-                        "Waiting for GDB"
-                    });
-                    ui.monospace(gdb.address.to_string());
-                    if let Some(error) = &gdb.error {
-                        ui.label(error);
-                    }
-                    if ui.button("Stop debugger server").clicked() {
-                        calc.debug_engine_mut().clear_debug_points();
-                        calc.pause();
-                        self.gdb = None;
-                    }
-                } else {
-                    let port = self.gdb_port.get_or_insert_with(|| "3333".into());
-                    ui.horizontal(|ui| {
-                        ui.label("Local TCP port");
-                        ui.add(egui::TextEdit::singleline(port).desired_width(65.0));
-                    });
-                    if ui.button("Start debugger server").clicked() {
-                        match port.trim().parse() {
-                            Ok(port) => match Gdb::start(([127, 0, 0, 1], port).into()) {
-                                Ok(gdb) => {
-                                    self.gdb = Some(gdb);
-                                    self.error = None;
-                                }
-                                Err(error) => {
-                                    self.error = Some(format!("Could not start GDB. {error}"))
-                                }
-                            },
-                            Err(_) => self.error = Some("Enter a valid TCP port.".into()),
+                        let port = self.gdb_port.get_or_insert_with(|| "3333".into());
+                        ui.horizontal(|ui| {
+                            ui.label("Local TCP port");
+                            ui.add(egui::TextEdit::singleline(port).desired_width(65.0));
+                        });
+                        if ui.button("Start debugger server").clicked() {
+                            match port.trim().parse() {
+                                Ok(port) => match Gdb::start(([127, 0, 0, 1], port).into()) {
+                                    Ok(gdb) => {
+                                        self.gdb = Some(gdb);
+                                        self.error = None;
+                                    }
+                                    Err(error) => {
+                                        self.error = Some(format!("Could not start GDB. {error}"))
+                                    }
+                                },
+                                Err(_) => self.error = Some("Enter a valid TCP port.".into()),
+                            }
                         }
                     }
-                }
-            });
-            ui.collapsing("LCD diagnostics", |ui| {
-                let lcd = calc.lcd_diagnostics();
-                ui.label(format!("N120 panel 0x{:08X}", lcd.id));
-                ui.label(format!(
-                    "Backlight {:.1}%",
-                    calc.backlight_fraction() * 100.0
-                ));
-                ui.label(format!("LCD updates {:.1}/s", self.display_rates.0))
+                });
+            }
+            if self.tool_panel == ToolPanel::Diagnostics {
+                ui.group(|ui| {
+                    ui.heading("LCD diagnostics");
+                    let lcd = calc.lcd_diagnostics();
+                    ui.label(format!("N120 panel 0x{:08X}", lcd.id));
+                    ui.label(format!(
+                        "Backlight {:.1}%",
+                        calc.backlight_fraction() * 100.0
+                    ));
+                    ui.label(format!("LCD updates {:.1}/s", self.display_rates.0))
                     .on_hover_text(
                         "LCD memory-write transfers that changed at least one framebuffer pixel",
                     );
-                ui.label(format!("GUI redraws {:.1}/s", self.display_rates.1));
-                ui.label(lcd.tearing_signal_hz.map_or_else(
-                    || "Tearing signal inactive".into(),
-                    |hz| format!("Modeled tearing signal {hz} Hz"),
-                ));
-                ui.label(match lcd.gamma {
-                    GammaStatus::NotProgrammed => "Gamma awaiting firmware configuration",
-                    GammaStatus::Incomplete => "Gamma configuration incomplete",
-                    GammaStatus::MatchesPanel => "Gamma matches selected panel",
-                    GammaStatus::Mismatch => "Gamma does not match selected panel",
-                });
-                for (index, command) in ["E0", "E1"].into_iter().enumerate() {
-                    let len = lcd.gamma_lengths[index];
-                    if len != 0 {
-                        ui.monospace(format!(
-                            "{command} {:02X?}",
-                            &lcd.gamma_bytes[index][..len.min(14)]
-                        ));
-                        if len > 14 {
-                            ui.label(format!("{len} bytes received"));
+                    ui.label(format!("GUI redraws {:.1}/s", self.display_rates.1));
+                    ui.label(lcd.tearing_signal_hz.map_or_else(
+                        || "Tearing signal inactive".into(),
+                        |hz| format!("Modeled tearing signal {hz} Hz"),
+                    ));
+                    ui.label(match lcd.gamma {
+                        GammaStatus::NotProgrammed => "Gamma awaiting firmware configuration",
+                        GammaStatus::Incomplete => "Gamma configuration incomplete",
+                        GammaStatus::MatchesPanel => "Gamma matches selected panel",
+                        GammaStatus::Mismatch => "Gamma does not match selected panel",
+                    });
+                    for (index, command) in ["E0", "E1"].into_iter().enumerate() {
+                        let len = lcd.gamma_lengths[index];
+                        if len != 0 {
+                            ui.monospace(format!(
+                                "{command} {:02X?}",
+                                &lcd.gamma_bytes[index][..len.min(14)]
+                            ));
+                            if len > 14 {
+                                ui.label(format!("{len} bytes received"));
+                            }
                         }
                     }
+                });
+                ui.group(|ui| {
+                    ui.heading("LED diagnostics");
+                    let [red, green, blue] = calc.exam_led().map(|duty| duty * 100.0);
+                    ui.label(format!(
+                        "Red {red:.0}% · Green {green:.0}% · Blue {blue:.0}%"
+                    ));
+                });
+            }
+        } else {
+            if self.tool_panel != ToolPanel::Project && self.tool_panel != ToolPanel::Preferences {
+                ui.label("Load an internal Flash image to begin.");
+            }
+        }
+        if self.tool_panel == ToolPanel::Preferences {
+            ui.group(|ui| {
+                ui.heading("Appearance");
+                let previous = self.appearance;
+                ui.checkbox(
+                    &mut self.appearance.smooth_lcd,
+                    "Smooth LCD when downscaled",
+                );
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.appearance.theme, DesktopTheme::System, "System");
+                    ui.selectable_value(&mut self.appearance.theme, DesktopTheme::Dark, "Dark");
+                    ui.selectable_value(&mut self.appearance.theme, DesktopTheme::Light, "Light");
+                });
+                if previous.theme != self.appearance.theme {
+                    self.appearance.theme.apply(ui.ctx());
+                }
+                if previous != self.appearance {
+                    self.appearance_error =
+                        self.appearance.save().err().map(|error| error.to_string());
+                }
+                if let Some(error) = &self.appearance_error {
+                    ui.label(error);
                 }
             });
-            ui.collapsing("LED diagnostics", |ui| {
-                let [red, green, blue] = calc.exam_led().map(|duty| duty * 100.0);
-                ui.label(format!(
-                    "Red {red:.0}% · Green {green:.0}% · Blue {blue:.0}%"
-                ));
-            });
-        } else {
-            ui.label("Load an internal Flash image to begin.");
-        }
-        if let Some(action) = action {
-            self.execute_shortcut(action);
-        }
-        ui.collapsing("Appearance", |ui| {
-            let previous = self.appearance;
-            ui.checkbox(
-                &mut self.appearance.smooth_lcd,
-                "Smooth LCD when downscaled",
-            );
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.appearance.theme, DesktopTheme::System, "System");
-                ui.selectable_value(&mut self.appearance.theme, DesktopTheme::Dark, "Dark");
-                ui.selectable_value(&mut self.appearance.theme, DesktopTheme::Light, "Light");
-            });
-            if previous.theme != self.appearance.theme {
-                self.appearance.theme.apply(ui.ctx());
+            if let Some(error) = &self.error {
+                ui.colored_label(Color32::from_rgb(180, 40, 35), error);
             }
-            if previous != self.appearance {
-                self.appearance_error = self.appearance.save().err().map(|error| error.to_string());
-            }
-            if let Some(error) = &self.appearance_error {
-                ui.label(error);
-            }
-        });
-        if let Some(error) = &self.error {
-            ui.colored_label(Color32::from_rgb(180, 40, 35), error);
         }
-        self.binding_settings(ui);
+        if self.tool_panel == ToolPanel::Display {
+            self.binding_settings(ui);
+        }
     }
 
     fn screen(&mut self, ctx: &egui::Context, lcd: Rect) {
@@ -1698,12 +2084,15 @@ impl Desktop {
         }
     }
 
-    fn calculator(&mut self, ui: &mut egui::Ui) {
-        let available = ui.available_rect_before_wrap().shrink(10.0);
-        let scale = (available.width() / ART_SIZE.x)
-            .min(available.height() / ART_SIZE.y)
+    fn calculator(&mut self, ui: &mut egui::Ui, viewport: Vec2) {
+        let fit = ((viewport.x - 48.0) / ART_SIZE.x)
+            .min((viewport.y - 48.0) / ART_SIZE.y)
             .max(0.02);
-        let body = Rect::from_center_size(available.center(), ART_SIZE * scale);
+        let scale = fit * self.device_zoom.clamp(1.0, 2.0);
+        let body_size = ART_SIZE * scale;
+        let content_size = Vec2::new(body_size.x.max(viewport.x), body_size.y.max(viewport.y));
+        let (content, _) = ui.allocate_exact_size(content_size, egui::Sense::hover());
+        let body = Rect::from_center_size(content.center(), body_size);
         let rect = |x, y, width, height| {
             Rect::from_min_size(
                 body.min + Vec2::new(x, y) * scale,
@@ -1711,9 +2100,9 @@ impl Desktop {
             )
         };
         let lcd = rect(185.0, 184.0, 792.0, 594.0);
-        self.screen(ui.ctx(), lcd);
+        self.lcd_render_size = lcd.size();
+        self.device_body = Some((body, scale));
         let hit = |position| hit_key(Pos2::ZERO + (position - body.min) / scale);
-        self.input(ui.ctx(), hit);
         let painter = ui.painter();
         if let Some(skin) = &self.skin {
             painter.image(skin.id(), body, TEXTURE_UV, Color32::WHITE);
@@ -1723,18 +2112,18 @@ impl Desktop {
         {
             painter.image(texture.id(), lcd, TEXTURE_UV, Color32::WHITE);
         }
-        if let Some(calc) = &self.calc {
+        if self.view.loaded {
             if self.frame.is_some() && self.respect_backlight && !self.always_on {
-                let alpha = ((1.0 - calc.backlight_fraction()) * 190.0).round() as u8;
+                let alpha = ((1.0 - self.view.backlight_fraction) * 190.0).round() as u8;
                 if alpha != 0 {
                     painter.rect_filled(lcd, 0, Color32::from_black_alpha(alpha));
                 }
             }
-            let [red, green, blue] = calc.exam_led().map(|level| (level * 255.0).round() as u8);
+            let [red, green, blue] = self.view.led.map(|level| (level * 255.0).round() as u8);
             let led = rect(563., 25., 34., 28.).center();
             painter.circle_filled(led, 20.0 * scale, Color32::from_gray(116));
             painter.circle_filled(led, 15.0 * scale, Color32::from_rgb(red, green, blue));
-            if self.always_on && (!self.guest_lcd_visible || !calc.backlight()) {
+            if self.always_on && (!self.guest_lcd_visible || !self.view.backlight_on) {
                 painter.text(
                     lcd.center_bottom() + Vec2::new(0.0, 6.0),
                     egui::Align2::CENTER_TOP,
@@ -1747,7 +2136,7 @@ impl Desktop {
                 let target = self
                     .target_speed
                     .map_or_else(|| "Unlimited".into(), |rate| format!("×{rate}"));
-                let hz = f64::from(calc.engine().clock_hz());
+                let hz = f64::from(self.view.clock_hz);
                 let text = format!(
                     "×{:.2} / {}   {:.1} M ticks/s\n{:.0} FPS   {:.0} LCD updates/s\nVirtual {:.3} s   Backlight {:.0}%",
                     self.measured_speed.0 / hz,
@@ -1755,8 +2144,8 @@ impl Desktop {
                     self.measured_speed.0 / 1e6,
                     self.display_rates.1,
                     self.display_rates.0,
-                    calc.cycles() as f64 / hz,
-                    calc.backlight_fraction() * 100.0,
+                    self.view.cycles as f64 / hz,
+                    self.view.backlight_fraction * 100.0,
                 );
                 let galley =
                     painter.layout_no_wrap(text, egui::FontId::monospace(11.0), Color32::WHITE);
@@ -1786,7 +2175,10 @@ impl Desktop {
 
 impl eframe::App for Desktop {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.with_machine(|app| app.update_status(ctx));
+        self.with_machine(|app| {
+            app.update_status(ctx);
+            app.capture_machine_view(ctx);
+        });
         if let Some(line) = self
             .benchmark
             .as_mut()
@@ -1797,7 +2189,23 @@ impl eframe::App for Desktop {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
-        self.with_machine(|app| app.draw(ui));
+        if self.library_open || self.pending_firmware {
+            self.with_machine(|app| app.draw(ui));
+        } else {
+            self.draw(ui);
+            let commands = std::mem::take(&mut self.workspace_commands);
+            if !commands.is_empty() {
+                self.with_machine(|app| app.apply_workspace_commands(commands));
+            }
+            if let Some((body, scale)) = self.device_body {
+                self.with_machine(|app| {
+                    app.input(ui.ctx(), |point| {
+                        hit_key(Pos2::ZERO + (point - body.min) / scale)
+                    });
+                    app.draw_smoke(ui);
+                });
+            }
+        }
         if let Some(dialog) = self.file_dialog.take() {
             if let Err(error) = self.show_file_dialog(dialog) {
                 self.error = Some(error.to_string());
@@ -1808,10 +2216,69 @@ impl eframe::App for Desktop {
 }
 
 impl Desktop {
+    fn capture_machine_view(&mut self, ctx: &egui::Context) {
+        self.view = self
+            .calc
+            .as_ref()
+            .map_or_else(MachineView::default, |calc| MachineView {
+                loaded: true,
+                running: calc.engine().is_running(),
+                clock_hz: calc.engine().clock_hz(),
+                lcd_transfers: calc.lcd_diagnostics().changed_transfers,
+                cycles: calc.cycles(),
+                backlight_fraction: calc.backlight_fraction(),
+                backlight_on: calc.backlight(),
+                led: calc.exam_led(),
+            });
+        if self.view.loaded {
+            let size = if self.lcd_render_size.x > 0.0 && self.lcd_render_size.y > 0.0 {
+                self.lcd_render_size
+            } else {
+                Vec2::new(WIDTH as f32, HEIGHT as f32)
+            };
+            self.screen(ctx, Rect::from_min_size(Pos2::ZERO, size));
+        }
+    }
+
+    fn apply_workspace_commands(&mut self, commands: Vec<WorkspaceCommand>) {
+        for command in commands {
+            match command {
+                WorkspaceCommand::Shortcut(binding) => self.execute_shortcut(binding),
+                WorkspaceCommand::RestartCpu => {
+                    if let Some(calc) = &mut self.calc {
+                        self.error = calc.restart_cpu().err().map(|error| error.to_string());
+                    }
+                }
+                WorkspaceCommand::Speed(speed) => {
+                    if let Some(calc) = &mut self.calc {
+                        let result = if let Some(multiplier) = speed {
+                            calc.set_virtual_speed(multiplier).map(|()| {
+                                self.target_speed = Some(multiplier);
+                                self.speed_input = multiplier.to_string();
+                            })
+                        } else {
+                            calc.set_speed(0);
+                            self.target_speed = None;
+                            Ok(())
+                        };
+                        self.error = result.err().map(String::from);
+                    }
+                }
+                WorkspaceCommand::SaveProject => {
+                    self.session_status = Some(match self.save_project() {
+                        Ok(()) => "Project saved".into(),
+                        Err(error) => error.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
     fn show_file_dialog(&mut self, dialog: FileDialog) -> Result<(), Box<dyn Error>> {
         self.with_machine(|app| app.release_inputs());
         let path = match dialog {
             FileDialog::Firmware(_) => select_file(false),
+            FileDialog::ImportProject => pick_file(false, SESSION_FILTER, "n120"),
             FileDialog::InstallDfu => pick_file(false, "DfuSe firmware (*.dfu)\0*.dfu\0\0", "dfu"),
             FileDialog::LoadSession => pick_file(false, SESSION_FILTER, "n120"),
             FileDialog::SaveSession => pick_file(true, SESSION_FILTER, "n120"),
@@ -1830,6 +2297,24 @@ impl Desktop {
                     &mut self.rom,
                     &mut self.sector3,
                 ][index] = Some(path);
+            }
+            FileDialog::ImportProject => {
+                let bytes = crate::read_image(&path, stm32_emulator::snapshot::MAX_FILE_SIZE)?;
+                let name = path
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("Imported session");
+                let root = self
+                    .project_root
+                    .as_ref()
+                    .ok_or("Project directory unavailable")?;
+                let project = Project::import(root, name, &bytes)?;
+                let mut result = None;
+                self.with_machine(|app| {
+                    app.refresh_projects();
+                    result = Some(app.open_project(project));
+                });
+                result.ok_or("Project import did not complete")??;
             }
             FileDialog::InstallDfu => {
                 let bytes = crate::read_image(&path, 16 * 1024 * 1024)?;
@@ -2017,6 +2502,224 @@ impl Desktop {
         self.stop_usb_ip();
     }
 
+    fn return_to_library(&mut self) {
+        match self.save_on_leave() {
+            Ok(()) => {
+                self.stop_usb_ip();
+                self.gdb = None;
+                self.release_inputs();
+                self.calc = None;
+                self.frame = None;
+                self.device_body = None;
+                self.project = None;
+                self.library_open = true;
+                self.tool_panel = ToolPanel::Closed;
+                self.refresh_projects();
+            }
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    fn draw_toolbar(&mut self, ui: &mut egui::Ui) -> bool {
+        let running = self.view.running;
+        let loaded = self.view.loaded;
+        let mut back = false;
+        let mut command = None;
+        let mut restart_cpu = false;
+        let mut save = false;
+        let mut speed = None;
+        ui.horizontal_wrapped(|ui| {
+            if self.project_root.is_some() {
+                back = ui.button("‹  Projects").clicked();
+            }
+            ui.label(
+                egui::RichText::new(
+                    self.project
+                        .as_ref()
+                        .map_or("NumWorks emulator", |project| &project.name),
+                )
+                .size(18.0)
+                .strong(),
+            );
+            ui.separator();
+            if ui
+                .add_enabled(
+                    loaded,
+                    egui::Button::new(
+                        egui::RichText::new(if running { "Pause" } else { "Run" })
+                            .color(Color32::WHITE),
+                    )
+                    .fill(Color32::from_rgb(45, 105, 187)),
+                )
+                .clicked()
+            {
+                command = Some(Binding::RunPause);
+            }
+            if ui
+                .add_enabled(loaded && !running, egui::Button::new("Step"))
+                .clicked()
+            {
+                command = Some(Binding::Step);
+            }
+            ui.add_enabled_ui(loaded, |ui| {
+                ui.menu_button("Reset", |ui| {
+                    if ui
+                        .add_enabled(!running, egui::Button::new("Restart CPU"))
+                        .clicked()
+                    {
+                        restart_cpu = true;
+                        ui.close();
+                    }
+                    if ui.button("Hardware Reset").clicked() {
+                        command = Some(Binding::HardwareReset);
+                        ui.close();
+                    }
+                });
+                ui.menu_button(
+                    self.target_speed
+                        .map_or_else(|| "Unlimited".into(), |value| format!("×{value}")),
+                    |ui| {
+                        ui.label("Target virtual speed");
+                        for preset in [0.1, 0.5, 1.0, 2.0, 10.0, 100.0] {
+                            if ui.button(format!("×{preset}")).clicked() {
+                                speed = Some(Some(preset));
+                                ui.close();
+                            }
+                        }
+                        if ui.button("Unlimited").clicked() {
+                            speed = Some(None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.speed_input)
+                                    .desired_width(80.0),
+                            );
+                            if ui.button("Apply").clicked() {
+                                match self.speed_input.trim().parse::<f64>() {
+                                    Ok(value) => {
+                                        speed = Some(Some(value));
+                                        ui.close();
+                                    }
+                                    Err(_) => {
+                                        self.error = Some("Enter a valid speed multiplier.".into())
+                                    }
+                                }
+                            }
+                        });
+                    },
+                );
+            });
+            ui.menu_button(
+                format!("Zoom {}%", (self.device_zoom * 100.0).round() as u32),
+                |ui| {
+                    ui.add(egui::Slider::new(&mut self.device_zoom, 1.0..=2.0).text("Device zoom"));
+                    if ui.button("Fit to window").clicked() {
+                        self.device_zoom = 1.0;
+                        ui.close();
+                    }
+                },
+            );
+            if self.project.is_some() && ui.button("Save").clicked() {
+                save = true;
+            }
+            if ui
+                .add_enabled(loaded, egui::Button::new("Screenshot"))
+                .clicked()
+            {
+                command = Some(Binding::Screenshot);
+            }
+            ui.menu_button("Tools", |ui| {
+                for (panel, title) in ToolPanel::ALL {
+                    if ui
+                        .selectable_label(self.tool_panel == panel, title)
+                        .clicked()
+                    {
+                        self.tool_panel = if self.tool_panel == panel {
+                            ToolPanel::Closed
+                        } else {
+                            panel
+                        };
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if restart_cpu {
+            self.workspace_commands.push(WorkspaceCommand::RestartCpu);
+        }
+        if let Some(command) = command {
+            self.workspace_commands
+                .push(WorkspaceCommand::Shortcut(command));
+        }
+        if let Some(speed) = speed {
+            self.workspace_commands.push(WorkspaceCommand::Speed(speed));
+        }
+        if save {
+            self.workspace_commands.push(WorkspaceCommand::SaveProject);
+        }
+        back
+    }
+
+    fn draw_panel_contents(&mut self, ui: &mut egui::Ui, docked: bool) {
+        if docked {
+            ui.horizontal(|ui| {
+                ui.heading(self.tool_panel.title());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Close").clicked() {
+                        self.tool_panel = ToolPanel::Closed;
+                    }
+                });
+            });
+            ui.separator();
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            self.controls(ui);
+            if self.tool_panel == ToolPanel::Preferences && self.project_root.is_some() {
+                self.updates
+                    .settings_ui(ui, settings_path("updates.json").as_deref());
+            }
+        });
+    }
+
+    fn draw_status(&self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if self.view.loaded {
+                let hz = f64::from(self.view.clock_hz);
+                ui.label(format!(
+                    "Actual ×{:.2} / {}",
+                    self.measured_speed.0 / hz,
+                    self.target_speed
+                        .map_or_else(|| "Unlimited".into(), |speed| format!("×{speed}"))
+                ));
+                ui.separator();
+                ui.label(format!(
+                    "{:.0} FPS  ·  {:.0} LCD updates/s",
+                    self.display_rates.1, self.display_rates.0
+                ));
+                ui.separator();
+                ui.label(if self.local_usb.is_some() {
+                    "USB: local connection"
+                } else if self.usb_ip.is_some() {
+                    "USB: server active"
+                } else {
+                    "USB: disconnected"
+                });
+            } else {
+                ui.label("No firmware running");
+            }
+            if let Some(status) = &self.session_status {
+                ui.separator();
+                ui.label(status);
+            }
+            if let Some(error) = &self.error {
+                ui.separator();
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+        });
+    }
+
     fn draw(&mut self, ui: &mut egui::Ui) {
         let begin = self.benchmark.as_ref().map(|_| Instant::now());
         if !self.startup_confirmed {
@@ -2024,11 +2727,22 @@ impl Desktop {
             self.startup_confirmed = true;
         }
         if self.project_root.is_some() {
-            self.updates
-                .ui(ui, settings_path("updates.json").as_deref());
+            self.updates.offer_ui(ui);
         }
         if self.library_open {
             ui.add_enabled_ui(!self.updates.gate_project(), |ui| self.draw_library(ui));
+            if self.tool_panel == ToolPanel::Preferences {
+                let mut open = true;
+                egui::Window::new("Preferences")
+                    .fade_in(false)
+                    .open(&mut open)
+                    .default_width(420.0)
+                    .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 80.0))
+                    .show(ui.ctx(), |ui| self.draw_panel_contents(ui, false));
+                if !open {
+                    self.tool_panel = ToolPanel::Closed;
+                }
+            }
             self.draw_smoke(ui);
             return;
         }
@@ -2036,61 +2750,10 @@ impl Desktop {
             ui.label("Checking for application updates…");
             return;
         }
-        if self.project_root.is_some() {
-            let mut back = false;
-            ui.horizontal(|ui| {
-                back = ui.button("Projects").clicked();
-                if let Some(project) = &self.project {
-                    ui.strong(&project.name);
-                    if ui.button("Save project").clicked() {
-                        self.session_status = Some(match self.save_project() {
-                            Ok(()) => "Project saved".into(),
-                            Err(error) => error.to_string(),
-                        });
-                    }
-                }
-            });
-            if let Some(project) = &mut self.project {
-                let changed = ui
-                    .horizontal_wrapped(|ui| {
-                        let changed = ui.checkbox(&mut project.autosave, "Save on exit").changed()
-                            | ui.checkbox(&mut project.periodic_save, "Save every minute")
-                                .changed();
-                        if let Some(status) = &self.session_status {
-                            ui.label(status);
-                        }
-                        changed
-                    })
-                    .inner;
-                if changed {
-                    self.project_preferences_dirty = true;
-                    if let Err(error) = self.write_project_preferences() {
-                        self.session_status = Some(error.to_string());
-                    }
-                }
-            }
-            if back {
-                match self.save_on_leave() {
-                    Ok(()) => {
-                        self.stop_usb_ip();
-                        self.gdb = None;
-                        self.release_inputs();
-                        self.calc = None;
-                        self.frame = None;
-                        self.project = None;
-                        self.library_open = true;
-                        self.refresh_projects();
-                        return;
-                    }
-                    Err(error) => self.error = Some(error.to_string()),
-                }
-            }
-            ui.separator();
-        }
         self.gui_frames = self.gui_frames.wrapping_add(1);
-        if let Some(calc) = &self.calc {
+        if self.view.loaded {
             let now = Instant::now();
-            let changes = calc.lcd_diagnostics().changed_transfers;
+            let changes = self.view.lcd_transfers;
             let (start, initial_changes, initial_frames) =
                 *self
                     .display_sample
@@ -2105,17 +2768,68 @@ impl Desktop {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
-        egui::Panel::right("controls")
-            .default_size(280.0)
-            .resizable(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.controls(ui));
-            });
-        egui::CentralPanel::default().show(ui, |ui| self.calculator(ui));
+        let back = egui::Panel::top("workspace_toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(10),
+            )
+            .show(ui, |ui| self.draw_toolbar(ui))
+            .inner;
+        if back {
+            self.with_machine(|app| app.return_to_library());
+            return;
+        }
+        egui::Panel::bottom("workspace_status")
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .inner_margin(8),
+            )
+            .show(ui, |ui| self.draw_status(ui));
+        let floating_tools = self.tool_panel != ToolPanel::Closed && ui.available_width() < 1100.0;
+        if self.tool_panel != ToolPanel::Closed && !floating_tools {
+            egui::Panel::right("workspace_tools")
+                .default_size(350.0)
+                .resizable(true)
+                .show(ui, |ui| {
+                    self.with_machine(|app| app.draw_panel_contents(ui, true))
+                });
+        }
+        egui::CentralPanel::default().show(ui, |ui| {
+            let stage = if ui.visuals().dark_mode {
+                Color32::from_rgb(22, 29, 39)
+            } else {
+                Color32::from_rgb(229, 235, 243)
+            };
+            egui::Frame::new()
+                .fill(stage)
+                .corner_radius(18)
+                .inner_margin(12)
+                .show(ui, |ui| {
+                    let viewport = ui.available_size();
+                    egui::ScrollArea::both()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.calculator(ui, viewport));
+                });
+        });
+        if floating_tools && self.tool_panel != ToolPanel::Closed {
+            let mut open = true;
+            egui::Window::new(self.tool_panel.title())
+                .fade_in(false)
+                .open(&mut open)
+                .default_width(350.0)
+                .anchor(egui::Align2::RIGHT_TOP, Vec2::new(-16.0, 72.0))
+                .show(ui.ctx(), |ui| {
+                    self.with_machine(|app| app.draw_panel_contents(ui, false))
+                });
+            if !open {
+                self.tool_panel = ToolPanel::Closed;
+            }
+        }
         if let (Some(begin), Some(benchmark)) = (begin, &mut self.benchmark) {
             benchmark.ui_work += begin.elapsed();
         }
-        self.draw_smoke(ui);
     }
 
     fn draw_smoke(&mut self, ui: &mut egui::Ui) {
@@ -2129,7 +2843,36 @@ impl Desktop {
             if ready {
                 smoke.render_count = smoke.render_count.saturating_add(1);
             }
-            if smoke.render_count >= 3 && self.benchmark.is_none() {
+            let screenshot = std::env::var_os("N120_SMOKE_SCREENSHOT").map(PathBuf::from);
+            if smoke.render_count >= 8
+                && !smoke.screenshot_requested
+                && let Some(path) = screenshot.as_ref()
+            {
+                smoke.screenshot_requested = true;
+                let path = path.clone();
+                let done = Arc::clone(&smoke.screenshot_done);
+                ui.ctx().request_screenshot(move |image| {
+                    let rgba: Vec<u8> = image
+                        .pixels
+                        .iter()
+                        .flat_map(|pixel| pixel.to_array())
+                        .collect();
+                    if let Err(error) = image::save_buffer(
+                        &path,
+                        &rgba,
+                        image.size[0] as u32,
+                        image.size[1] as u32,
+                        image::ColorType::Rgba8,
+                    ) {
+                        eprintln!("Desktop screenshot failed: {error}");
+                    }
+                    done.store(true, Ordering::Relaxed);
+                });
+            }
+            if smoke.render_count >= if screenshot.is_some() { 9 } else { 3 }
+                && self.benchmark.is_none()
+                && (screenshot.is_none() || smoke.screenshot_done.load(Ordering::Relaxed))
+            {
                 smoke.complete.store(true, Ordering::Relaxed);
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             } else if Instant::now() >= smoke.deadline
@@ -2146,6 +2889,33 @@ impl Desktop {
                 ui.ctx().request_repaint_after(Duration::from_millis(12));
             }
         }
+    }
+}
+
+fn library_title(ui: &mut egui::Ui) {
+    ui.vertical(|ui| {
+        ui.label(
+            egui::RichText::new("YOUR WORKSPACE")
+                .strong()
+                .color(Color32::from_rgb(89, 158, 255)),
+        );
+        ui.label(egui::RichText::new("NumWorks projects").size(30.0).strong());
+        ui.label("Pick up where you left off, or start with a new calculator.");
+    });
+}
+
+fn project_last_opened(timestamp: u64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let days = now.saturating_sub(timestamp) / 86_400;
+    match days {
+        0 => "Opened today".into(),
+        1 => "Opened yesterday".into(),
+        n if n < 30 => format!("Opened {n} days ago"),
+        n if n < 365 => format!("Opened {} months ago", n / 30),
+        n => format!("Opened {} years ago", n / 365),
     }
 }
 
@@ -2339,6 +3109,7 @@ mod tests {
 
     #[test]
     fn appearance_round_trips_and_applies_an_explicit_theme() {
+        assert!(Appearance::default().theme == DesktopTheme::Dark);
         let original = Appearance {
             theme: DesktopTheme::Light,
             smooth_lcd: false,

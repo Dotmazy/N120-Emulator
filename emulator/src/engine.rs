@@ -496,7 +496,7 @@ impl Engine {
                     return Some(Duration::from_secs_f64(seconds.clamp(1e-9, 1.0)));
                 }
                 // Steps retire one tick each, so stop where per-step pacing would.
-                budget = budget.min(virtual_due - elapsed + 1);
+                budget = budget.min(virtual_due.saturating_sub(elapsed).saturating_add(1));
             }
             let steps = self.execute::<BREAKPOINTS>(idle_ticks, true, budget);
             left -= steps;

@@ -233,7 +233,7 @@ impl Updates {
         ctx.request_repaint();
     }
 
-    pub fn ui(&mut self, ui: &mut eframe::egui::Ui, path: Option<&Path>) {
+    pub fn offer_ui(&mut self, ui: &mut eframe::egui::Ui) {
         if let Some(version) = self.offer.as_ref().map(|offer| offer.version.to_string()) {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Update {version} is available."));
@@ -249,7 +249,11 @@ impl Updates {
                 }
             });
         }
-        ui.collapsing("Application updates", |ui| {
+    }
+
+    pub fn settings_ui(&mut self, ui: &mut eframe::egui::Ui, path: Option<&Path>) {
+        ui.group(|ui| {
+            ui.heading("Application updates");
             ui.add_enabled_ui(self.job.is_none(), |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.settings.policy, Policy::Automatic, "Automatic");
