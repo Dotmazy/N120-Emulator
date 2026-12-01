@@ -207,12 +207,14 @@ fn systick_follows_the_stm32h7_clock_during_firmware_clock_switches() {
     run(&mut calc, 64_000);
     assert_eq!(count(&calc), 33_625);
 
+    // Instructions take one 1 MHz core cycle, 64 board ticks: the flag sets
+    // with the 1000th, not the 999th.
     write(&mut calc, systick + 4, 124);
     write(&mut calc, systick + 8, 0);
-    run(&mut calc, 63_999);
+    run(&mut calc, 63_936);
     let flag = |calc: &Calculator| calc.read_memory(systick, Width::Word).unwrap() & (1 << 16);
     assert_eq!(flag(&calc), 0);
-    run(&mut calc, 1);
+    run(&mut calc, 64);
     assert_eq!(flag(&calc), 1 << 16);
 }
 
@@ -242,21 +244,22 @@ fn dwt_cycle_counter_follows_rcc_and_preserves_its_value_across_trace_gates() {
     write(&mut calc, demcr, 1 << 24);
     write(&mut calc, cyccnt, u32::MAX - 10);
     write(&mut calc, dwt_ctrl, 1);
-    step(&mut calc, 8);
-    assert_eq!(count(&calc), 56); // 67 core cycles across the 32-bit wrap
+    // One core cycle per instruction, across the 32-bit wrap.
+    step(&mut calc, 540);
+    assert_eq!(count(&calc), 529);
 
     write(&mut calc, demcr, 0);
     step(&mut calc, 8);
-    assert_eq!(count(&calc), 56);
+    assert_eq!(count(&calc), 529);
     write(&mut calc, rcc + 0x10, 1); // 4 MHz core
     write(&mut calc, demcr, 1 << 24);
     let snapshot = calc.save_session().unwrap();
     for calc in [&mut calc, &mut Calculator::load_session(&snapshot).unwrap()] {
         step(calc, 16);
-        assert_eq!(count(calc), 57);
+        assert_eq!(count(calc), 545);
         write(calc, dwt_ctrl, 0);
         step(calc, 16);
-        assert_eq!(count(calc), 57);
+        assert_eq!(count(calc), 545);
     }
 }
 
