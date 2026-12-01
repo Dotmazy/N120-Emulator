@@ -1,0 +1,6 @@
+{
+  "latest": "0.0.1",
+  "window": "numwork-emulator_windows.exe",
+  "linux_x86_64": "numwork-emulator_x86_64",
+  "linux_aarm64": "numwork-emulator_aarm64"
+}
