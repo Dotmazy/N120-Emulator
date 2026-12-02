@@ -317,6 +317,55 @@ fn thumb2_reversals_accept_high_registers_and_preserve_flags() {
 }
 
 #[test]
+fn thumb2_most_significant_multiplies_keep_the_top_word_and_preserve_flags() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xfb50, 0xf201, // SMMUL r2, r0, r1
+            0xfb50, 0xf311, // SMMULR r3, r0, r1
+            0xfb50, 0x4501, // SMMLA r5, r0, r1, r4
+            0xfb60, 0x4601, // SMMLS r6, r0, r1, r4
+            0xfb60, 0x4711, // SMMLSR r7, r0, r1, r4
+            0xfb51, 0xf106, // SMMUL r1, r1, r6 (Rust's float formatting, LibreCalc)
+        ],
+    );
+    for (left, right, expected) in [
+        (
+            0x8000_0001,
+            0x7fff_ffff,
+            [
+                0xc000_0000,
+                0xc000_0001,
+                0xd234_5678,
+                0x5234_5677,
+                0x5234_5677,
+            ],
+        ),
+        (
+            0x0001_8000,
+            0x0000_8000,
+            [0, 1, 0x1234_5678, 0x1234_5677, 0x1234_5677],
+        ),
+    ] {
+        let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+        engine.set_debug_register(0, left).unwrap();
+        engine.set_debug_register(1, right).unwrap();
+        engine.set_debug_register(4, 0x1234_5678).unwrap();
+        let xpsr = engine.cpu().xpsr();
+        for (dst, expected) in [2, 3, 5, 6, 7].into_iter().zip(expected) {
+            engine.step().unwrap();
+            assert_eq!(engine.cpu().registers()[dst], expected, "r{dst}");
+        }
+        engine.step().unwrap();
+        let top = (i64::from(right as i32) * i64::from(expected[3] as i32)) >> 32;
+        assert_eq!(engine.cpu().registers()[1], top as u32);
+        assert_eq!(engine.cpu().registers()[0], left);
+        assert_eq!(engine.cpu().xpsr(), xpsr);
+    }
+}
+
+#[test]
 fn thumb2_saturating_arithmetic_clamps_both_stages_and_sets_sticky_q() {
     let firmware = image(
         FLASH,

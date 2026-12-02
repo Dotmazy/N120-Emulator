@@ -1572,6 +1572,27 @@ impl Cpu {
                 self.write(low, output as u32);
                 self.write(high, (output >> 32) as u32);
             }
+            Instruction::MostSignificantMultiply {
+                dst,
+                lhs,
+                rhs,
+                acc,
+                subtract,
+                round,
+            } => {
+                let product =
+                    i64::from(self.registers[lhs] as i32) * i64::from(self.registers[rhs] as i32);
+                let addend = acc.map_or(0, |index| i64::from(self.registers[index] as i32) << 32);
+                let mut result = if subtract {
+                    addend.wrapping_sub(product)
+                } else {
+                    addend.wrapping_add(product)
+                };
+                if round {
+                    result = result.wrapping_add(0x8000_0000);
+                }
+                self.write(dst, (result >> 32) as u32);
+            }
             Instruction::Multiply {
                 dst,
                 lhs,
