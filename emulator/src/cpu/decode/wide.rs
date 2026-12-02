@@ -78,6 +78,26 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             subtract: !half && op == 1,
         });
     }
+    if matches!(first & 0xfff0, 0xfb50 | 0xfb60) && second & 0xe0 == 0 {
+        let subtract = first & 0xfff0 == 0xfb60;
+        let acc = usize::from(second >> 12);
+        let dst = usize::from((second >> 8) & 15);
+        let (lhs, rhs) = (usize::from(first & 15), usize::from(second & 15));
+        if [dst, lhs, rhs].iter().any(|&r| matches!(r, 13 | 15))
+            || acc == 13
+            || (subtract && acc == 15)
+        {
+            return None;
+        }
+        return Some(Instruction::MostSignificantMultiply {
+            dst,
+            lhs,
+            rhs,
+            acc: (acc != 15).then_some(acc),
+            subtract,
+            round: second & 0x10 != 0,
+        });
+    }
     if matches!(first & 0xfff0, 0xfb80 | 0xfba0 | 0xfbc0 | 0xfbe0) && second & 0xf0 == 0 {
         let low = usize::from(second >> 12);
         let high = usize::from((second >> 8) & 15);

@@ -162,6 +162,16 @@ pub(super) enum Instruction {
         signed: bool,
         accumulate: bool,
     },
+    /// SMMUL, SMMLA and SMMLS (and the rounding R forms): the top word of a signed 64-bit
+    /// product, optionally added to or subtracted from `acc` << 32.
+    MostSignificantMultiply {
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+        acc: Option<usize>,
+        subtract: bool,
+        round: bool,
+    },
     Multiply {
         dst: usize,
         lhs: usize,
