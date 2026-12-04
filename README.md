@@ -295,7 +295,7 @@ entry and icon under `share/`. Run the raw executable directly or extract the
 archive into your user prefix, for example `~/.local`. For the launcher to find
 `numworks`, its `bin` directory must be on your desktop session's `PATH`.
 The standard package targets glibc systems. The CI artifacts are built on Ubuntu
-24.04. AppImage packaging is currently unavailable.
+22.04 and need glibc 2.35 or newer. AppImage packaging is currently unavailable.
 
 ```sh
 cargo run --locked --release -p numworks
