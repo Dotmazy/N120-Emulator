@@ -807,6 +807,29 @@ impl Bus {
         self.system.as_ref().map(system::System::vector_base)
     }
 
+    pub(crate) fn supervisor_call_exception(
+        &self,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+    ) -> u16 {
+        self.system.as_ref().map_or(11, |system| {
+            system.supervisor_call_exception(active, exception_masks, basepri)
+        })
+    }
+
+    pub(crate) fn unprivileged<R>(&mut self, access: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.core;
+        if let Some((_, negative)) = saved {
+            self.set_core(Some((false, negative)));
+        }
+        let result = access(self);
+        if saved.is_some() {
+            self.set_core(saved);
+        }
+        result
+    }
+
     pub(crate) fn undefined_instruction_exception(
         &self,
         active: u16,

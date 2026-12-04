@@ -1,4 +1,4 @@
-use super::{Adjust, Alu, Instruction, Operand, Width, sign_extend};
+use super::{Adjust, Alu, Instruction, Lanes, Operand, Parallel, Width, sign_extend};
 
 pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
     if first & 0xfff0 == 0xe8d0 && second & 0xffe0 == 0xf000 {
@@ -11,6 +11,9 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             index,
             half: second & 0x10 != 0,
         });
+    }
+    if let Some(instruction) = exclusive(first, second) {
+        return Some(instruction);
     }
     if first & 0xfff0 == 0xfab0 && second & 0xf0f0 == 0xf080 && first & 15 == second & 15 {
         return Some(Instruction::CountLeadingZeros {
@@ -59,6 +62,37 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             src,
             rotate: 0,
             add: None,
+        });
+    }
+    if first & 0xff80 == 0xfa80 && second & 0xf080 == 0xf000 {
+        let op = match (first >> 4) & 7 {
+            0 => Parallel::Add8,
+            1 => Parallel::Add16,
+            2 => Parallel::Asx,
+            4 => Parallel::Sub8,
+            5 => Parallel::Sub16,
+            6 => Parallel::Sax,
+            _ => return None,
+        };
+        let lanes = match (second >> 4) & 3 {
+            0 => Lanes::Wrap,
+            1 => Lanes::Saturate,
+            2 => Lanes::Halve,
+            _ => return None,
+        };
+        let dst = usize::from((second >> 8) & 15);
+        let lhs = usize::from(first & 15);
+        let rhs = usize::from(second & 15);
+        if [dst, lhs, rhs].iter().any(|&r| matches!(r, 13 | 15)) {
+            return None;
+        }
+        return Some(Instruction::ParallelArithmetic {
+            op,
+            lanes,
+            signed: second & 0x40 == 0,
+            dst,
+            lhs,
+            rhs,
         });
     }
     if matches!(first & 0xfff0, 0xfb00 | 0xfb10) && second & 0xc0 == 0 {
@@ -188,6 +222,24 @@ pub(super) fn decode(first: u16, second: u16) -> Option<Instruction> {
             lhs: usize::from(first & 15),
             rhs: usize::from(second & 15),
             signed: first & 0x20 == 0,
+        });
+    }
+    if matches!(first & 0xffd0, 0xf300 | 0xf380) && second & 0x8020 == 0 {
+        let dst = usize::from((second >> 8) & 15);
+        let src = usize::from(first & 15);
+        let arithmetic = first & 0x20 != 0;
+        let shift = u32::from((second >> 10) & 28 | (second >> 6) & 3);
+        if matches!(dst, 13 | 15) || matches!(src, 13 | 15) || arithmetic && shift == 0 {
+            return None;
+        }
+        let signed = first & 0x80 == 0;
+        return Some(Instruction::Saturate {
+            dst,
+            src,
+            shift,
+            arithmetic,
+            bits: u32::from(second & 31) + u32::from(signed),
+            signed,
         });
     }
     if matches!(first & 0xfff0, 0xf340 | 0xf360 | 0xf3c0) && second & 0x8020 == 0 {
@@ -362,6 +414,58 @@ fn data(first: u16, second: u16) -> Option<Instruction> {
     })
 }
 
+fn exclusive(first: u16, second: u16) -> Option<Instruction> {
+    let base = usize::from(first & 15);
+    let reg = usize::from(second >> 12);
+    let (word, offset, width, status) = match first & 0xfff0 {
+        0xe840 | 0xe850 => (
+            true,
+            u32::from(second & 255) * 4,
+            Width::Word,
+            usize::from((second >> 8) & 15),
+        ),
+        0xe8c0 | 0xe8d0 if second & 0x0fe0 == 0x0f40 => (
+            false,
+            0,
+            if second & 0x10 == 0 {
+                Width::Byte
+            } else {
+                Width::Half
+            },
+            usize::from(second & 15),
+        ),
+        _ => return None,
+    };
+    let load = first & 0x10 != 0;
+    if base == 15 || matches!(reg, 13 | 15) {
+        return None;
+    }
+    if load {
+        // The unused register field must be all ones.
+        let unused = if word {
+            (second >> 8) & 15
+        } else {
+            second & 15
+        };
+        return (unused == 15).then_some(Instruction::LoadExclusive {
+            reg,
+            base,
+            offset,
+            width,
+        });
+    }
+    if matches!(status, 13 | 15) || status == base || status == reg {
+        return None;
+    }
+    Some(Instruction::StoreExclusive {
+        status,
+        reg,
+        base,
+        offset,
+        width,
+    })
+}
+
 fn transfer(first: u16, second: u16) -> Option<Instruction> {
     let base = usize::from(first & 15);
     let reg = usize::from(second >> 12);
@@ -374,13 +478,30 @@ fn transfer(first: u16, second: u16) -> Option<Instruction> {
         2 => Width::Word,
         _ => return None,
     };
+    let positive = first & 0x80 != 0;
+    if load && reg == 15 && width != Width::Word {
+        let hint = base == 15 || positive || second & 0xf00 == 0xc00 || second & 0xfc0 == 0;
+        return hint.then_some(Instruction::Nop);
+    }
     if signed && (!load || width == Width::Word)
         || reg == 15 && (!load || width != Width::Word)
         || base == 15 && !load
     {
         return None;
     }
-    let positive = first & 0x80 != 0;
+    if base != 15 && !positive && second & 0xf00 == 0xe00 {
+        if matches!(reg, 13 | 15) {
+            return None;
+        }
+        return Some(Instruction::UnprivilegedTransfer {
+            reg,
+            base,
+            offset: u32::from(second & 255),
+            width,
+            load,
+            signed,
+        });
+    }
     let (offset, add, pre, writeback) = if base == 15 || positive {
         (
             Operand::Imm(u32::from(second & 0xfff)),

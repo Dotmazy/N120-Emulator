@@ -9,7 +9,7 @@ use crate::{
     memory::{Bus, CodeSource, MemoryError, WatchpointHit, Watchpoints, Width},
     profiles::CpuType,
 };
-use decode::{Adjust, Alu, Instruction, Operand};
+use decode::{Adjust, Alu, Instruction, Lanes, Operand, Parallel};
 
 #[derive(Clone, Copy)]
 struct Decoded {
@@ -274,6 +274,8 @@ const C: u32 = 1 << 29;
 const V: u32 = 1 << 28;
 const T: u32 = 1 << 24;
 const Q: u32 = 1 << 27;
+/// APSR.GE[3:0], one bit per byte lane, set by the plain parallel add/subtracts.
+const GE: u32 = 0xf << 16;
 const PRIMASK: u32 = 1;
 const FAULTMASK: u32 = 2;
 
@@ -367,6 +369,12 @@ pub struct Cpu {
     fpu: [u64; 16],
     fpscr: u32,
     wait_for_event: Option<bool>,
+    /// The local exclusive monitor: the address and size an LDREX tagged, or
+    /// `None` in Open Access. Not saved: a restored core starts in Open
+    /// Access, so an interrupted LDREX/STREX sequence simply retries, which
+    /// the architecture permits at any time.
+    #[serde(skip)]
+    exclusive: Option<(u32, Width)>,
 }
 
 impl Cpu {
@@ -388,6 +396,7 @@ impl Cpu {
             fpu: [0; 16],
             fpscr: 0,
             wait_for_event: None,
+            exclusive: None,
         }
     }
 
@@ -901,6 +910,9 @@ impl Cpu {
                     | Instruction::CompareBranch { .. }
                     | Instruction::Transfer { .. }
                     | Instruction::WideTransfer { .. }
+                    | Instruction::UnprivilegedTransfer { .. }
+                    | Instruction::LoadExclusive { .. }
+                    | Instruction::StoreExclusive { .. }
             )
         {
             self.registers[15] = next_pc;
@@ -987,6 +999,43 @@ impl Cpu {
                     (false, _) => address,
                 };
                 watchpoints.match_access(bus, address, width, 1, load)
+            }
+            Instruction::UnprivilegedTransfer {
+                base,
+                offset,
+                width,
+                load,
+                ..
+            } => watchpoints.match_access(
+                bus,
+                self.registers[base].wrapping_add(offset),
+                width,
+                1,
+                load,
+            ),
+            Instruction::LoadExclusive {
+                base,
+                offset,
+                width,
+                ..
+            } => watchpoints.match_access(
+                bus,
+                self.registers[base].wrapping_add(offset),
+                width,
+                1,
+                true,
+            ),
+            // Only a store the monitor permits accesses memory.
+            Instruction::StoreExclusive {
+                base,
+                offset,
+                width,
+                ..
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                (self.exclusive == Some((address, width)))
+                    .then(|| watchpoints.match_access(bus, address, width, 1, false))
+                    .flatten()
             }
             Instruction::DualTransfer {
                 base,
@@ -1119,6 +1168,7 @@ impl Cpu {
         self.xpsr = (self.xpsr & !0x1ff) | u32::from(number);
         self.it = 0;
         self.control &= !4;
+        self.exclusive = None;
         bus.ack_exception(number);
         self.sync_core(bus);
         Ok(())
@@ -1159,6 +1209,7 @@ impl Cpu {
             ),
         );
         bus.set_active_exception((self.xpsr & 0x1ff) as u16);
+        self.exclusive = None;
         if !returning_from_nmi {
             self.exception_masks &= !FAULTMASK;
         }
@@ -1325,6 +1376,62 @@ impl Cpu {
                     bus.write(address, width, self.operand_register(reg, pc))?;
                 }
             }
+            Instruction::UnprivilegedTransfer {
+                reg,
+                base,
+                offset,
+                width,
+                load,
+                signed,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                if load {
+                    let value = bus.unprivileged(|bus| bus.read(address, width))?;
+                    let value = match (signed, width) {
+                        (true, Width::Byte) => value as i8 as i32 as u32,
+                        (true, Width::Half) => value as i16 as i32 as u32,
+                        _ => value,
+                    };
+                    self.write(reg, value);
+                } else {
+                    let value = self.registers[reg];
+                    bus.unprivileged(|bus| bus.write(address, width, value))?;
+                }
+            }
+            Instruction::LoadExclusive {
+                reg,
+                base,
+                offset,
+                width,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                // Exclusive accesses fault when unaligned, whatever CCR.UNALIGN_TRP.
+                if !address.is_multiple_of(width.bytes()) {
+                    return Err(CpuError::Misaligned(address));
+                }
+                let value = bus.read(address, width)?;
+                self.exclusive = Some((address, width));
+                self.write(reg, value);
+            }
+            Instruction::StoreExclusive {
+                status,
+                reg,
+                base,
+                offset,
+                width,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                if !address.is_multiple_of(width.bytes()) {
+                    return Err(CpuError::Misaligned(address));
+                }
+                let tagged = self.exclusive == Some((address, width));
+                if tagged {
+                    bus.write(address, width, self.registers[reg])?;
+                }
+                self.exclusive = None;
+                self.write(status, u32::from(!tagged));
+            }
+            Instruction::ClearExclusive => self.exclusive = None,
             Instruction::Address { dst, base, offset } => {
                 let address = self.operand_register(base, pc) & !3;
                 self.write(dst, address.wrapping_add(offset));
@@ -1500,6 +1607,46 @@ impl Cpu {
                 let result =
                     result.wrapping_add(add.map_or(0, |register| self.registers[register]));
                 self.write(dst, result);
+            }
+            Instruction::ParallelArithmetic {
+                op,
+                lanes,
+                signed,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let (result, ge) =
+                    parallel(op, lanes, signed, self.registers[lhs], self.registers[rhs]);
+                if lanes == Lanes::Wrap {
+                    self.xpsr = (self.xpsr & !GE) | ge << 16;
+                }
+                self.write(dst, result);
+            }
+            Instruction::Saturate {
+                dst,
+                src,
+                shift,
+                arithmetic,
+                bits,
+                signed,
+            } => {
+                let value = self.registers[src];
+                let value = if arithmetic {
+                    i64::from((value as i32) >> shift)
+                } else {
+                    i64::from((value << shift) as i32)
+                };
+                let (low, high) = if signed {
+                    (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i64 << bits) - 1)
+                };
+                let result = value.clamp(low, high);
+                if result != value {
+                    self.xpsr |= Q;
+                }
+                self.write(dst, result as u32);
             }
             Instruction::SaturatingArithmetic {
                 dst,
@@ -1705,13 +1852,15 @@ impl Cpu {
             Instruction::Break(immediate) => return Ok(StepOutcome::Breakpoint(immediate)),
             Instruction::SupervisorCall => {
                 let vectors = bus.vector_base().ok_or_else(&unsupported)?;
-                if self.faultmask() != 0 {
-                    return Err(self.lock_up((self.xpsr & 0x1ff) as u16, unsupported()));
+                let active = (self.xpsr & 0x1ff) as u16;
+                // At priority -1 or -2 even the HardFault an SVC escalates to
+                // cannot be taken.
+                if self.faultmask() != 0 || matches!(active, 2 | 3) {
+                    return Err(self.lock_up(active, unsupported()));
                 }
-                if self.xpsr & 0x1ff != 0 || self.primask() != 0 {
-                    return Err(unsupported());
-                }
-                self.enter_exception(bus, vectors, 11)?;
+                let exception =
+                    bus.supervisor_call_exception(active, self.exception_masks, self.basepri);
+                self.enter_exception(bus, vectors, exception)?;
             }
             Instruction::Wait { event } => {
                 if bus.vector_base().is_some() && (!event || !bus.take_event()) {
@@ -1895,4 +2044,54 @@ fn shift(op: Alu, value: u32, count: u32, carry: bool) -> (u32, bool) {
         Alu::Rrx => ((u32::from(carry) << 31) | (value >> 1), value & 1 != 0),
         _ => unreachable!("only shift operations reach this function"),
     }
+}
+
+/// A parallel add/subtract on the bytes or halfwords of `lhs` and `rhs`: the result, and the
+/// GE bits (one per byte, both bytes of a halfword together) a plain one sets.
+fn parallel(op: Parallel, lanes: Lanes, signed: bool, lhs: u32, rhs: u32) -> (u32, u32) {
+    let width = if matches!(op, Parallel::Add8 | Parallel::Sub8) {
+        8
+    } else {
+        16
+    };
+    let mask = (1u32 << width) - 1;
+    let lane = |value: u32, index: u32| {
+        let raw = (value >> (index * width)) & mask;
+        if signed {
+            i64::from(((raw << (32 - width)) as i32) >> (32 - width))
+        } else {
+            i64::from(raw)
+        }
+    };
+    let (low, high) = if signed {
+        (-(1i64 << (width - 1)), (1i64 << (width - 1)) - 1)
+    } else {
+        (0, i64::from(mask))
+    };
+    let (mut result, mut ge) = (0, 0);
+    for index in 0..32 / width {
+        let (other, subtract) = match op {
+            Parallel::Asx => (1 - index, index == 0),
+            Parallel::Sax => (1 - index, index == 1),
+            Parallel::Sub8 | Parallel::Sub16 => (index, true),
+            Parallel::Add8 | Parallel::Add16 => (index, false),
+        };
+        let (left, right) = (lane(lhs, index), lane(rhs, other));
+        let value = if subtract { left - right } else { left + right };
+        let out = match lanes {
+            Lanes::Wrap => value,
+            Lanes::Saturate => value.clamp(low, high),
+            Lanes::Halve => value >> 1,
+        };
+        result |= (out as u32 & mask) << (index * width);
+        // Signed lanes and unsigned differences: not negative; unsigned sums: a carry out.
+        if if signed || subtract {
+            value >= 0
+        } else {
+            value > high
+        } {
+            ge |= ((1 << (width / 8)) - 1) << (index * width / 8);
+        }
+    }
+    (result, ge)
 }

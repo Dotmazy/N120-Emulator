@@ -402,6 +402,63 @@ fn thumb2_saturating_arithmetic_clamps_both_stages_and_sets_sticky_q() {
 }
 
 #[test]
+fn thumb2_ssat_usat_shift_then_clamp_and_set_sticky_q() {
+    // USAT r0, #4, r0 (i16::clamp in LibreCalc's slider), SSAT r1, #8, r2, ASR #4.
+    let firmware = image(FLASH, 0x2405_0000, &[0xf380, 0x0004, 0xf322, 0x1107]);
+    for (value, usat, usat_q, ssat, ssat_q) in [
+        (7, 7, false, 0, false),
+        (u32::MAX - 4, 0, true, u32::MAX, false),
+        (100, 15, true, 6, false),
+        (0x8000, 15, true, 127, true),
+        (0xffff_7000, 0, true, (-128i32) as u32, true),
+    ] {
+        let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+        engine.set_debug_register(0, value).unwrap();
+        engine.set_debug_register(2, value).unwrap();
+        engine.set_debug_register(25, 0xa100_0000).unwrap();
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[0], usat);
+        assert_eq!(engine.cpu().xpsr(), 0xa100_0000 | u32::from(usat_q) << 27);
+        engine.set_debug_register(25, 0xa100_0000).unwrap();
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[1], ssat);
+        assert_eq!(engine.cpu().xpsr(), 0xa100_0000 | u32::from(ssat_q) << 27);
+    }
+}
+
+#[test]
+fn thumb2_parallel_arithmetic_works_per_lane_and_sets_ge_for_plain_forms() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xfa82, 0xf213, // QADD8 r2, r2, r3 (i8::saturating_add in LibreCalc's Units)
+            0xfa80, 0xf441, // UADD8 r4, r0, r1
+            0xfad0, 0xf561, // UHSUB16 r5, r0, r1
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    for (register, value) in [
+        (0, 0xff01_8000),
+        (1, 0x0201_8001),
+        (2, 0x7f80_0110),
+        (3, 0x01ff_f001),
+        (25, 0xa100_0000),
+    ] {
+        engine.set_debug_register(register, value).unwrap();
+    }
+    for (dst, result, psr) in [
+        (2, 0x7f80_f111, 0xa100_0000),
+        (4, 0x0102_0001, 0xa10a_0000),
+        (5, 0x7e80_ffff, 0xa10a_0000),
+    ] {
+        engine.step().unwrap();
+        assert_eq!(engine.cpu().registers()[dst], result);
+        assert_eq!(engine.cpu().xpsr(), psr);
+    }
+}
+
+#[test]
 fn debugger_watchpoints_stop_before_overlapping_guest_accesses() {
     let ram = 0x2400_0000;
     let image = image(FLASH, 0x2405_0000, &[0x6008, 0x680a, 0xbe03]); // STR, LDR, BKPT.
@@ -1308,4 +1365,254 @@ fn fetching_from_execute_never_memory_is_an_instruction_access_violation() {
     let read = |address| engine.bus().read(address, Width::Word).unwrap();
     assert_eq!(read(0xe000_ed28), 1); // IACCVIOL, no fault address
     assert_eq!(read(engine.cpu().msp() + 24), 0x2400_0000);
+}
+
+const AXI_SRAM: u32 = 0x2400_0000;
+
+#[test]
+fn exclusive_store_succeeds_only_after_a_matching_exclusive_load() {
+    let firmware = image(
+        FLASH,
+        0x2405_0000,
+        &[
+            0xe851, 0x2f00, // LDREX r2, [r1]
+            0xe841, 0x4300, // STREX r3, r4, [r1]: succeeds
+            0xe841, 0x5300, // STREX r3, r5, [r1]: monitor open, fails
+            0xe8d1, 0x2f4f, // LDREXB r2, [r1]
+            0xe8c1, 0x4f53, // STREXH r3, r4, [r1]: size differs, fails
+            0xe8d1, 0x2f5f, // LDREXH r2, [r1]
+            0xf3bf, 0x8f2f, // CLREX
+            0xe8c1, 0x5f53, // STREXH r3, r5, [r1]: cleared, fails
+            0xe851, 0x2f00, // LDREX r2, [r1]
+            0xe841, 0x5301, // STREX r3, r5, [r1, #4]: address differs, fails
+            0xe851, 0x2f01, // LDREX r2, [r1, #4]
+            0xe841, 0x5301, // STREX r3, r5, [r1, #4]: succeeds
+        ],
+    );
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine
+        .bus_mut()
+        .write(AXI_SRAM, Width::Word, 0x1234_5678)
+        .unwrap();
+    for (register, value) in [(1, AXI_SRAM), (3, 7), (4, 0xcafe_f00d), (5, 0xdead_beef)] {
+        engine.set_debug_register(register, value).unwrap();
+    }
+    let word = |engine: &Engine, address| engine.bus().read(address, Width::Word).unwrap();
+    for (r2, r3, memory) in [
+        (0x1234_5678, 7, 0x1234_5678),
+        (0x1234_5678, 0, 0xcafe_f00d),
+        (0x1234_5678, 1, 0xcafe_f00d),
+        (0x0d, 1, 0xcafe_f00d),
+        (0x0d, 1, 0xcafe_f00d),
+        (0xf00d, 1, 0xcafe_f00d),
+        (0xf00d, 1, 0xcafe_f00d),
+        (0xf00d, 1, 0xcafe_f00d),
+        (0xcafe_f00d, 1, 0xcafe_f00d),
+        (0xcafe_f00d, 1, 0xcafe_f00d),
+        (0, 1, 0xcafe_f00d),
+    ] {
+        engine.step().unwrap();
+        let registers = engine.cpu().registers();
+        assert_eq!((registers[2], registers[3]), (r2, r3));
+        assert_eq!(word(&engine, AXI_SRAM), memory);
+    }
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().registers()[3], 0);
+    assert_eq!(word(&engine, AXI_SRAM + 4), 0xdead_beef);
+}
+
+#[test]
+fn exception_entry_clears_the_exclusive_monitor() {
+    let mut firmware = vec![0; 0xa0];
+    for (offset, word) in [(0, 0x2405_0000u32), (4, FLASH + 0x81), (44, FLASH + 0x91)] {
+        firmware[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    // LDREX r2, [r1]; SVC; STREX r3, r4, [r1]
+    for (index, half) in [0xe851u16, 0x2f00, 0xdf00, 0xe841, 0x4300]
+        .into_iter()
+        .enumerate()
+    {
+        firmware[0x80 + index * 2..0x82 + index * 2].copy_from_slice(&half.to_le_bytes());
+    }
+    firmware[0x90..0x92].copy_from_slice(&0x4770u16.to_le_bytes()); // BX LR
+    let profile = Profile::stm32h725vet6();
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    engine
+        .bus_mut()
+        .map_cortex_system(profile.cpu, FLASH)
+        .unwrap();
+    engine.set_debug_register(1, AXI_SRAM).unwrap();
+    engine.set_debug_register(4, 5).unwrap();
+    for _ in 0..4 {
+        engine.step().unwrap(); // LDREX, SVC, BX LR, STREX
+    }
+    assert_eq!(engine.cpu().pc(), FLASH + 0x8a);
+    assert_eq!(engine.cpu().registers()[3], 1);
+    assert_eq!(engine.bus().read(AXI_SRAM, Width::Word).unwrap(), 0);
+}
+
+#[test]
+fn exclusive_accesses_require_natural_alignment() {
+    let firmware = image(FLASH, 0x2405_0000, &[0xe8d1, 0x2f5f]); // LDREXH r2, [r1]
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    engine.set_debug_register(1, AXI_SRAM + 1).unwrap();
+    engine.step().unwrap();
+    assert!(matches!(engine.state(), State::Faulted(_)));
+    assert_eq!(engine.cpu().pc(), FLASH + 8);
+}
+
+#[test]
+fn preload_and_hint_instructions_execute_as_nops() {
+    let code = [
+        0xf891, 0xf000, // PLD [r1]
+        0xf911, 0xfc04, // PLI [r1, #-4]
+        0xf811, 0xf012, // PLD [r1, r2, LSL #1]
+        0xf89f, 0xf010, // PLD [pc, #16]
+        0xf8b1, 0xf000, // LDRH pc, [r1]: unallocated memory hint
+        0xf3af, 0x8000, // NOP.W
+        0xf3af, 0x8001, // YIELD.W
+        0xf3af, 0x80f5, // DBG #5
+        0xf3af, 0x8004, // SEV.W
+        0xbf10, // YIELD
+        0xbf50, // unallocated hint
+    ];
+    let firmware = image(FLASH, 0x2405_0000, &code);
+    let mut engine = Engine::boot(&Profile::stm32h725vet6(), &firmware, None, None).unwrap();
+    // Unmapped: a preload never faults.
+    engine.set_debug_register(1, 0xdead_0000).unwrap();
+    engine.set_debug_register(2, 0x40).unwrap();
+    let before = engine.cpu().registers();
+    for _ in 0..11 {
+        engine.step().unwrap();
+        assert!(!matches!(engine.state(), State::Faulted(_)));
+    }
+    let after = engine.cpu().registers();
+    assert_eq!(after[..15], before[..15]);
+    assert_eq!(engine.cpu().pc(), FLASH + 8 + 2 * code.len() as u32);
+}
+
+#[test]
+fn unprivileged_loads_and_stores_are_checked_as_unprivileged_from_privileged_code() {
+    // Privileged: LDR of the protected page succeeds, LDRT of it faults.
+    let mut code = R1_PROTECTED.to_vec();
+    code.extend([0x680a, 0xf851, 0x3e00, 0xbe01]); // ldr r2, [r1]; ldrt r3, [r1]; bkpt #1
+    let ldrt = FLASH + 0x44 + 2 * (code.len() as u32 - 3);
+    let engine = mpu_engine(&code, 1 << 16, 3 << 24);
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(4))
+    ));
+    let read = |address| engine.bus().read(address, Width::Word).unwrap();
+    assert_eq!(read(0xe000_ed28), 0x82); // MMARVALID | DACCVIOL
+    assert_eq!(read(0xe000_ed34), 0x2400_1000);
+    assert_eq!(read(engine.cpu().msp() + 24), ldrt);
+    // The core is privileged again afterwards.
+    assert_eq!(engine.cpu().control() & 1, 0);
+
+    // STRT likewise.
+    let mut code = R1_PROTECTED.to_vec();
+    code.extend([0xf841, 0x2e04, 0xbe01]); // strt r2, [r1, #4]; bkpt #1
+    let engine = mpu_engine(&code, 1 << 16, 3 << 24);
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(4))
+    ));
+    assert_eq!(
+        engine.bus().read(0xe000_ed34, Width::Word).unwrap(),
+        0x2400_1004
+    );
+
+    // Permitted pages work, with sign extension and the immediate offset.
+    let code = [
+        0xf240, 0x0100, 0xf2c2, 0x4100, // r1 = 0x2400_0000
+        0x2280, 0x704a, // movs r2, #0x80; strb r2, [r1, #1]
+        0xf911, 0x3e01, // ldrsbt r3, [r1, #1]
+        0xf841, 0x2e08, // strt r2, [r1, #8]
+        0xf851, 0x4e08, // ldrt r4, [r1, #8]
+        0xbe01,
+    ];
+    let engine = mpu_engine(&code, 1 << 16, 3 << 24);
+    assert!(matches!(
+        engine.state(),
+        State::Paused(StopReason::Breakpoint(1))
+    ));
+    assert_eq!(engine.cpu().registers()[3], 0xffff_ff80);
+    assert_eq!(engine.cpu().registers()[4], 0x80);
+}
+
+/// An H725 with HardFault at `bkpt #3`, SVCall at `svc_handler` and PendSV at
+/// `svc` so a PendSV handler can make a supervisor call.
+fn svc_engine(code: &[u16], svc_handler: &[u16]) -> Engine {
+    let mut firmware = vec![0; 0xc0];
+    for (offset, word) in [
+        (0, 0x2405_0000u32),
+        (4, FLASH + 0x81),
+        (12, FLASH + 0xa1),
+        (44, FLASH + 0x91),
+        (56, FLASH + 0xb1),
+    ] {
+        firmware[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    let mut place = |at: usize, halves: &[u16]| {
+        for (index, half) in halves.iter().enumerate() {
+            firmware[at + index * 2..at + index * 2 + 2].copy_from_slice(&half.to_le_bytes());
+        }
+    };
+    place(0x80, code);
+    place(0x90, svc_handler);
+    place(0xa0, &[0xbe03]);
+    place(0xb0, &[0xdf00]);
+    let profile = Profile::stm32h725vet6();
+    let mut engine = Engine::boot(&profile, &firmware, None, None).unwrap();
+    engine
+        .bus_mut()
+        .map_cortex_system(profile.cpu, FLASH)
+        .unwrap();
+    engine
+}
+
+#[test]
+fn svc_that_cannot_preempt_escalates_to_hardfault() {
+    const HFSR: u32 = 0xe000_ed2c;
+    // With PRIMASK set.
+    let mut engine = svc_engine(&[0xb672, 0xdf00], &[0x4770]);
+    engine.step().unwrap();
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 3);
+    assert_eq!(engine.cpu().pc(), FLASH + 0xa0);
+    assert_eq!(engine.bus().read(HFSR, Width::Word).unwrap(), 1 << 30);
+    // The stacked return address follows the SVC.
+    let stacked = engine.bus().read(engine.cpu().msp() + 24, Width::Word);
+    assert_eq!(stacked.unwrap(), FLASH + 0x84);
+
+    // From its own handler: equal priority cannot preempt.
+    let mut engine = svc_engine(&[0xdf00], &[0xdf00]);
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 11);
+    engine.step().unwrap();
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 3);
+    assert_eq!(engine.bus().read(HFSR, Width::Word).unwrap(), 1 << 30);
+}
+
+#[test]
+fn svc_from_a_lower_priority_handler_preempts_it() {
+    let mut engine = svc_engine(&[0xbf00, 0xbf00, 0xbf00], &[0xbf00]);
+    let bus = engine.bus_mut();
+    bus.write(0xe000_ed20, Width::Word, 0x00f0_0000).unwrap(); // PendSV priority 0xf0
+    bus.write(0xe000_ed04, Width::Word, 1 << 28).unwrap(); // PENDSVSET
+    // PendSV is taken and its SVC preempts it.
+    for _ in 0..4 {
+        if engine.cpu().xpsr() & 0x1ff == 11 {
+            break;
+        }
+        engine.step().unwrap();
+    }
+    assert_eq!(engine.cpu().xpsr() & 0x1ff, 11);
+    assert_eq!(engine.cpu().pc(), FLASH + 0x90);
+    assert_eq!(engine.cpu().registers()[14], 0xffff_fff1); // returns to a handler
+    let frame = engine.cpu().msp();
+    let read = |address| engine.bus().read(address, Width::Word).unwrap();
+    assert_eq!(read(frame + 28) & 0x1ff, 14); // preempted PendSV
+    assert_eq!(read(frame + 24), FLASH + 0xb2);
+    assert_eq!(engine.bus().read(0xe000_ed2c, Width::Word).unwrap(), 0);
 }
