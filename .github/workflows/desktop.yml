@@ -35,7 +35,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libwayland-dev libx11-dev libxkbcommon-dev libegl-dev libgl-dev libgl1-mesa-dri xvfb xauth weston openssl desktop-file-utils
+          sudo apt-get install -y build-essential pkg-config libwayland-dev libx11-dev libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libegl-dev libgl-dev libgl1-mesa-dri xvfb xauth weston openssl desktop-file-utils
           desktop-file-validate linux/io.github.Dotmazy.N120Emulator.desktop
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --workspace --all-targets

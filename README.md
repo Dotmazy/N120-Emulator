@@ -284,7 +284,7 @@ packages. Mesa provides OpenGL where a hardware driver is unavailable.
 
 ```sh
 sudo apt-get install build-essential pkg-config libwayland-dev libx11-dev \
-    libxkbcommon-dev libegl-dev libgl-dev libgl1-mesa-dri curl openssl
+    libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libegl-dev libgl-dev libgl1-mesa-dri curl openssl
 bash linux/build.sh
 ```
 
