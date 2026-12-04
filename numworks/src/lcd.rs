@@ -1,5 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use stm32_emulator::{
     memory::InstructionClock,
@@ -118,6 +121,11 @@ impl Lcd {
         self.awake && self.on
     }
 
+    /// Whether the panel drives its tearing-effect output.
+    pub fn tearing_signal(&self) -> bool {
+        self.visible() && self.tearing_output
+    }
+
     pub fn diagnostics(&self) -> LcdDiagnostics {
         let expected = expected_gamma(self.id);
         let gamma = if self.gamma_lengths == [0, 0] {
@@ -137,7 +145,7 @@ impl Lcd {
             gamma_bytes: self.gamma_bytes,
             gamma_lengths: self.gamma_lengths,
             changed_transfers: self.changed_transfers,
-            tearing_signal_hz: (self.visible() && self.tearing_output).then_some(TE_HZ),
+            tearing_signal_hz: self.tearing_signal().then_some(TE_HZ),
         }
     }
 
@@ -293,16 +301,30 @@ impl Lcd {
     }
 }
 
+/// The pins whose two-bit MODER field is 0b01 (general-purpose output).
+fn output_pins(mode: u32) -> u32 {
+    let low = mode & 0x5555_5555;
+    let high = (mode >> 1) & 0x5555_5555;
+    // One bit per pin at even positions, then packed into the low 16 bits.
+    let mut pins = low & !high;
+    pins = (pins | pins >> 1) & 0x3333_3333;
+    pins = (pins | pins >> 2) & 0x0f0f_0f0f;
+    pins = (pins | pins >> 4) & 0x00ff_00ff;
+    (pins | pins >> 8) & 0x0000_ffff
+}
+
 pub struct DisplayGpio {
-    lcd: Arc<Mutex<Lcd>>,
+    /// `Lcd::tearing_signal`, kept current by `LcdBus`, so polling the pin
+    /// does not lock the LCD.
+    tearing: Arc<AtomicBool>,
     gpio: Gpio,
     clock: InstructionClock,
 }
 
 impl DisplayGpio {
-    pub fn new(lcd: Arc<Mutex<Lcd>>, clock: InstructionClock) -> Self {
+    pub fn new(lcd: &LcdBus, clock: InstructionClock) -> Self {
         let mut device = Self {
-            lcd,
+            tearing: lcd.tearing.clone(),
             gpio: Gpio::default(),
             clock,
         };
@@ -324,8 +346,7 @@ impl Device for DisplayGpio {
         if offset != 0x10 {
             return self.gpio.read(offset);
         }
-        let lcd = self.lcd.lock().unwrap();
-        let signal = lcd.visible() && lcd.tearing_output;
+        let signal = self.tearing.load(Ordering::Relaxed);
         let tick = self.clock.ticks();
         // A 1 ms tearing-effect pulse at 60 Hz, measured in instruction-clock ticks.
         let te = signal && tick % (64_000_000 / u64::from(TE_HZ)) < 64_000;
@@ -335,12 +356,9 @@ impl Device for DisplayGpio {
         if !te {
             input &= !2;
         }
-        for pin in 0..16 {
-            if (mode >> (2 * pin)) & 3 == 1 {
-                input = (input & !(1 << pin)) | (output & (1 << pin));
-            }
-        }
-        input
+        // Output pins (MODER field 0b01) read back their output level.
+        let outputs = output_pins(mode);
+        (input & !outputs) | (output & outputs)
     }
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
         self.gpio.write(offset, value, mask);
@@ -351,11 +369,27 @@ impl Device for DisplayGpio {
     }
 }
 
-pub struct LcdBus(pub Arc<Mutex<Lcd>>);
+pub struct LcdBus {
+    lcd: Arc<Mutex<Lcd>>,
+    /// `Lcd::tearing_signal` after the last change through this bus.
+    tearing: Arc<AtomicBool>,
+}
+
+impl LcdBus {
+    pub fn new(lcd: Arc<Mutex<Lcd>>) -> Self {
+        let tearing = Arc::new(AtomicBool::new(lcd.lock().unwrap().tearing_signal()));
+        Self { lcd, tearing }
+    }
+
+    /// Publish the tearing-effect state for `DisplayGpio`.
+    fn publish(&self, lcd: &Lcd) {
+        self.tearing.store(lcd.tearing_signal(), Ordering::Relaxed);
+    }
+}
 
 impl Device for LcdBus {
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
-        snapshot::encode(&*self.0.lock().unwrap())
+        snapshot::encode(&*self.lcd.lock().unwrap())
     }
 
     fn restore_state(&mut self, bytes: &[u8]) -> Result<(), SnapshotError> {
@@ -369,14 +403,15 @@ impl Device for LcdBus {
         // Upload cursors live in the frontend, so a restored display starts
         // with every column eligible for upload.
         lcd.column_revisions = vec![lcd.revision; WIDTH].into_boxed_slice();
-        *self.0.lock().unwrap() = lcd;
+        self.publish(&lcd);
+        *self.lcd.lock().unwrap() = lcd;
         Ok(())
     }
 
     fn read(&self, offset: u32) -> u32 {
         let _sample = stm32_emulator::perf::scope(stm32_emulator::perf::Area::Lcd);
         if offset == DATA {
-            self.0.lock().unwrap().read_data()
+            self.lcd.lock().unwrap().read_data()
         } else {
             0
         }
@@ -387,15 +422,40 @@ impl Device for LcdBus {
         if mask & 0xffff == 0 {
             return;
         }
-        let mut lcd = self.0.lock().unwrap();
+        let mut lcd = self.lcd.lock().unwrap();
         match offset {
             0 => lcd.select(value as u8),
             DATA => lcd.write_data(value as u16),
             _ => {}
         }
+        self.publish(&lcd);
     }
 
     fn reset(&mut self) {
-        self.0.lock().unwrap().reset();
+        let mut lcd = self.lcd.lock().unwrap();
+        lcd.reset();
+        self.publish(&lcd);
+    }
+}
+
+#[cfg(test)]
+mod output_pin_tests {
+    use super::output_pins;
+
+    #[test]
+    fn output_pins_match_a_per_pin_scan() {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for _ in 0..10_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let mode = seed as u32;
+            let expected = (0..16)
+                .filter(|pin| (mode >> (2 * pin)) & 3 == 1)
+                .fold(0, |pins, pin| pins | 1 << pin);
+            assert_eq!(output_pins(mode), expected, "MODER {mode:#010x}");
+        }
+        assert_eq!(output_pins(0x5555_5555), 0xffff);
+        assert_eq!(output_pins(0xffff_ffff), 0);
     }
 }

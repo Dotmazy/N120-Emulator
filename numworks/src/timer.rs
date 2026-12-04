@@ -84,6 +84,10 @@ impl Default for InputClock {
 
 impl InputClock {
     fn fraction(self, source_hz: u32) -> u64 {
+        if self.denominator == source_hz {
+            // `remainder * source_hz / source_hz`.
+            return u64::from(self.remainder);
+        }
         u64::from(self.remainder) * u64::from(source_hz) / u64::from(self.denominator)
     }
 
@@ -92,6 +96,17 @@ impl InputClock {
             return elapsed;
         }
         let fraction = self.fraction(source_hz);
+        // The same arithmetic in 64 bits while it cannot overflow, which
+        // covers any interval between two accesses in practice.
+        if let Some(sum) = elapsed
+            .checked_mul(u64::from(self.hz))
+            .and_then(|product| product.checked_add(fraction))
+        {
+            let denominator = u64::from(source_hz);
+            self.remainder = (sum % denominator) as u32;
+            self.denominator = source_hz;
+            return sum / denominator;
+        }
         let sum = u128::from(elapsed) * u128::from(self.hz) + u128::from(fraction);
         let denominator = u128::from(source_hz);
         self.remainder = (sum % denominator) as u32;
@@ -500,6 +515,60 @@ impl Device for Timer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `InputClock::advance` must equal the plain 128-bit formula, including
+    /// intervals around the 64-bit fast path's overflow limit.
+    #[test]
+    fn input_clock_advance_matches_wide_arithmetic() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for round in 0..20_000 {
+            let hz = 1 + (next() % 600_000_000) as u32;
+            let source_hz = 1 + (next() % 600_000_000) as u32;
+            let denominator = if round % 3 == 0 {
+                source_hz
+            } else {
+                1 + (next() % 600_000_000) as u32
+            };
+            let remainder = (next() % u64::from(denominator)) as u32;
+            let elapsed = match round % 4 {
+                0 => next() % 1_000,
+                1 => next() % 100_000_000,
+                // Near where `elapsed * hz` stops fitting in 64 bits.
+                2 => (u64::MAX / u64::from(hz))
+                    .wrapping_add(next() % 5)
+                    .wrapping_sub(2),
+                _ => next(),
+            };
+            let mut clock = InputClock {
+                hz,
+                remainder,
+                denominator,
+            };
+            let fraction = u128::from(remainder) * u128::from(source_hz) / u128::from(denominator);
+            let sum = u128::from(elapsed) * u128::from(hz) + fraction;
+            let expected = if hz == source_hz && remainder == 0 {
+                (elapsed, remainder, denominator)
+            } else {
+                (
+                    u64::try_from(sum / u128::from(source_hz)).unwrap_or(u64::MAX),
+                    (sum % u128::from(source_hz)) as u32,
+                    source_hz,
+                )
+            };
+            let ticks = clock.advance(elapsed, source_hz);
+            assert_eq!(
+                (ticks, clock.remainder, clock.denominator),
+                expected,
+                "hz {hz} source {source_hz} remainder {remainder}/{denominator} elapsed {elapsed}"
+            );
+        }
+    }
 
     #[test]
     fn compare_flags_follow_each_channel_across_wraps_in_both_directions() {
