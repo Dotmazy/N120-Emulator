@@ -367,11 +367,12 @@ impl Calculator {
             RtcRcc::new(rtc.clone(), lines.clone(), timers.clone()),
         )?;
         bus.replace_device("GPIOA", MatrixGpio::new(keyboard.clone(), 0))?;
-        bus.replace_device("GPIOB", DisplayGpio::new(lcd.clone(), clock.clone()))?;
+        let lcd_bus = LcdBus::new(lcd.clone());
+        bus.replace_device("GPIOB", DisplayGpio::new(&lcd_bus, clock.clone()))?;
         bus.replace_device("GPIOC", MatrixGpio::new(keyboard.clone(), 1))?;
         let backlight = Backlight::new(clock);
         bus.replace_device("GPIOD", BacklightGpio::new(backlight.clone()))?;
-        bus.map_device("LCD", lcd::BASE, lcd::DATA + 4, LcdBus(lcd.clone()))?;
+        bus.map_device("LCD", lcd::BASE, lcd::DATA + 4, lcd_bus)?;
         bus.map_device("OCTOSPI1", flash::OCTOSPI, 0x400, Octospi(nor.clone()))?;
         bus.map_executable_storage(
             "External NOR",

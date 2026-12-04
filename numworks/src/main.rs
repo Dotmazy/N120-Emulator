@@ -1,3 +1,4 @@
+mod bench;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod capture;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -39,6 +40,9 @@ fn main() -> Result<(), Box<dyn Error>> {
         .is_some_and(|arg| arg == "--apply-n120-update")
     {
         return updates::apply(args);
+    }
+    if first.as_deref().is_some_and(|arg| arg == "--bench") {
+        return bench::run(args);
     }
     if first.as_deref().is_some_and(|arg| arg == "--gdb-serve") {
         return gdb::serve(args);

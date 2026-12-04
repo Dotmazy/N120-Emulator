@@ -52,6 +52,23 @@ pub(super) enum Adjust {
     Revsh,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Parallel {
+    Add8,
+    Add16,
+    Asx,
+    Sax,
+    Sub16,
+    Sub8,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lanes {
+    Wrap,
+    Saturate,
+    Halve,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum Instruction {
     Alu {
@@ -89,6 +106,28 @@ pub(super) enum Instruction {
         pre: bool,
         writeback: bool,
     },
+    UnprivilegedTransfer {
+        reg: usize,
+        base: usize,
+        offset: u32,
+        width: Width,
+        load: bool,
+        signed: bool,
+    },
+    LoadExclusive {
+        reg: usize,
+        base: usize,
+        offset: u32,
+        width: Width,
+    },
+    StoreExclusive {
+        status: usize,
+        reg: usize,
+        base: usize,
+        offset: u32,
+        width: Width,
+    },
+    ClearExclusive,
     Address {
         dst: usize,
         base: usize,
@@ -136,6 +175,22 @@ pub(super) enum Instruction {
         rotate: u32,
         add: Option<usize>,
     },
+    ParallelArithmetic {
+        op: Parallel,
+        lanes: Lanes,
+        signed: bool,
+        dst: usize,
+        lhs: usize,
+        rhs: usize,
+    },
+    Saturate {
+        dst: usize,
+        src: usize,
+        shift: u32,
+        arithmetic: bool,
+        bits: u32,
+        signed: bool,
+    },
     SaturatingArithmetic {
         dst: usize,
         lhs: usize,
@@ -162,8 +217,6 @@ pub(super) enum Instruction {
         signed: bool,
         accumulate: bool,
     },
-    /// SMMUL, SMMLA and SMMLS (and the rounding R forms): the top word of a signed 64-bit
-    /// product, optionally added to or subtracted from `acc` << 32.
     MostSignificantMultiply {
         dst: usize,
         lhs: usize,
@@ -341,7 +394,6 @@ pub(super) fn decode16(hw: u16, cpu: CpuType) -> Option<Instruction> {
         24 | 25 if imm8 != 0 => {
             let load = hw & 0x800 != 0;
             let base = low(8);
-            // STM with the base in the list is supported when it is the lowest register.
             if !load && imm8 & (1 << base) != 0 && imm8.trailing_zeros() != base as u32 {
                 return None;
             }
@@ -416,6 +468,7 @@ fn decode_misc(hw: u16, cpu: CpuType) -> Option<Instruction> {
             event: hw == 0xbf20,
         },
         0xbf40 => SendEvent,
+        0xbf10..=0xbff0 if hw & 15 == 0 => Nop,
         0xbf01..=0xbfdf if hw & 15 != 0 && cpu == CpuType::CortexM7 => It(hw as u8),
         _ if hw & 0xf500 == 0xb100 && cpu == CpuType::CortexM7 => CompareBranch {
             reg: dst,
@@ -439,6 +492,17 @@ pub(super) fn decode32(first: u16, second: u16, cpu: CpuType) -> Option<Instruct
     }
     if first == 0xf3bf && matches!(second, 0x8f4f | 0x8f5f | 0x8f6f) {
         return Some(Nop);
+    }
+    if cpu == CpuType::CortexM7 && first == 0xf3bf && second == 0x8f2f {
+        return Some(ClearExclusive);
+    }
+    if cpu == CpuType::CortexM7 && first == 0xf3af && second & 0xd700 == 0x8000 {
+        return Some(match second & 0xff {
+            2 => Wait { event: true },
+            3 => Wait { event: false },
+            4 => SendEvent,
+            _ => Nop,
+        });
     }
 
     let link = second & 0xd000 == 0xd000;

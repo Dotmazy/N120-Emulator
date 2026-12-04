@@ -1093,7 +1093,7 @@ fn partial_frame_tracks_changed_rows_and_visibility() {
     let calc = Calculator::boot(&firmware(&[0xbe00], &[])).unwrap();
     let mut pixels = Vec::new();
     let (initial, _, _) = calc.frame_rows(None, &mut pixels).unwrap();
-    let mut device = LcdBus(calc.lcd.clone());
+    let mut device = LcdBus::new(calc.lcd.clone());
     device.write(0, 0x3a, 0xffff);
     device.write(lcd::DATA, 0x55, 0xffff);
     device.write(0, 0x2c, 0xffff);
@@ -1186,7 +1186,7 @@ fn panel_gamma_tracks_guest_configuration() {
     let mut program = firmware(&[0xbe00], &[]);
     program.lcd_id = Some(0x4e5401);
     let calc = Calculator::boot(&program).unwrap();
-    let mut device = LcdBus(calc.lcd.clone());
+    let mut device = LcdBus::new(calc.lcd.clone());
     let gamma = || calc.lcd_diagnostics().gamma;
     assert_eq!(gamma(), crate::GammaStatus::NotProgrammed);
     device.write(0, 0xe0, 0xffff);

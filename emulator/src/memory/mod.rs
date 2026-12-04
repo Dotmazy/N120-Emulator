@@ -29,6 +29,15 @@ const PAGE_SIZE: usize = 4096;
 /// peripheral; measure per bus on hardware if timing needs to be closer.
 const PERIPHERAL_WAIT_CYCLES: u64 = 16;
 
+const DATA_MAPPING_SLOTS: usize = 16;
+
+/// The `Bus::data_mappings` slot for `address`, by 1 KiB block: the
+/// smallest peripheral mapping.
+#[inline(always)]
+fn data_mapping_slot(address: u32) -> usize {
+    ((address >> 10).wrapping_mul(0x9e37_79b1) >> 28) as usize
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Width {
@@ -81,7 +90,10 @@ impl Error for MemoryError {}
 pub struct Bus {
     mappings: Vec<Mapping>,
     fetch_mapping: Cell<Option<usize>>,
-    data_mapping: Cell<Option<usize>>,
+    /// Recently used data mappings by address hash, so alternating accesses
+    /// to a few peripherals skip the search. Entries are hints: a hit is
+    /// used only if that mapping covers the address.
+    data_mappings: [Cell<u32>; DATA_MAPPING_SLOTS],
     storage: Vec<Storage>,
     devices: Vec<Box<dyn Device>>,
     optional_snapshot_devices: Vec<usize>,
@@ -553,7 +565,7 @@ impl Bus {
         let mut bus = Self {
             mappings: Vec::new(),
             fetch_mapping: Cell::new(None),
-            data_mapping: Cell::new(None),
+            data_mappings: std::array::from_fn(|_| Cell::new(u32::MAX)),
             storage: Vec::new(),
             devices: Vec::new(),
             optional_snapshot_devices: Vec::new(),
@@ -805,6 +817,29 @@ impl Bus {
 
     pub(crate) fn vector_base(&self) -> Option<u32> {
         self.system.as_ref().map(system::System::vector_base)
+    }
+
+    pub(crate) fn supervisor_call_exception(
+        &self,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+    ) -> u16 {
+        self.system.as_ref().map_or(11, |system| {
+            system.supervisor_call_exception(active, exception_masks, basepri)
+        })
+    }
+
+    pub(crate) fn unprivileged<R>(&mut self, access: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.core;
+        if let Some((_, negative)) = saved {
+            self.set_core(Some((false, negative)));
+        }
+        let result = access(self);
+        if saved.is_some() {
+            self.set_core(saved);
+        }
+        result
     }
 
     pub(crate) fn undefined_instruction_exception(
@@ -1069,14 +1104,14 @@ impl Bus {
         access: Access,
     ) -> Result<(Target, u32), MemoryError> {
         let len = u64::from(width.bytes());
-        let (mapping, offset) = if let Some(index) = self.data_mapping.get()
-            && let Some(mapping) = self.mappings.get(index)
+        let slot = &self.data_mappings[data_mapping_slot(address)];
+        let (mapping, offset) = if let Some(mapping) = self.mappings.get(slot.get() as usize)
             && let Some(offset) = mapping.offset(address, len)
         {
             (mapping, offset)
         } else {
             let (index, offset) = self.locate_index(address, len)?;
-            self.data_mapping.set(Some(index));
+            slot.set(index as u32);
             (&self.mappings[index], offset)
         };
         if mapping.permissions & access as u8 == 0
@@ -1301,6 +1336,14 @@ impl Bus {
         }
         self.fetch_mapping.set(Some(index));
         Ok((mapping, offset))
+    }
+
+    /// The device counter behind a device code source's version, if any.
+    pub(crate) fn code_counter(&self, source: CodeSource) -> Option<Arc<AtomicU64>> {
+        match source {
+            CodeSource::Page { .. } => None,
+            CodeSource::Device(index) => self.devices[index].code_revision_counter(),
+        }
     }
 
     pub(crate) fn code_epoch(&self) -> u64 {

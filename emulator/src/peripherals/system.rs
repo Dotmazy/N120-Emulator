@@ -506,6 +506,25 @@ impl System {
         basepri: u8,
     ) -> u16 {
         let priority = (state.scb[6] >> ((number - 4) * 8)) as u8;
+        // SHCSR.MEMFAULTENA (16) and USGFAULTENA (18).
+        if Self::can_preempt(state, priority, active, exception_masks, basepri)
+            && state.scb[0x24 / 4] & (1 << (number + 12)) != 0
+        {
+            return number;
+        }
+        state.scb[0x2c / 4] |= 1 << 30; // HFSR.FORCED
+        3
+    }
+
+    /// Whether a synchronous exception of `priority` preempts the current
+    /// execution priority.
+    fn can_preempt(
+        state: &Registers,
+        priority: u8,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+    ) -> bool {
         let preempts = match active {
             0 => true,
             4..=6 => priority < (state.scb[6] >> ((active - 4) * 8)) as u8,
@@ -518,13 +537,22 @@ impl System {
             }
             _ => false,
         };
-        // SHCSR.MEMFAULTENA (16) and USGFAULTENA (18).
-        if exception_masks == 0
-            && (basepri == 0 || priority < basepri)
-            && preempts
-            && state.scb[0x24 / 4] & (1 << (number + 12)) != 0
-        {
-            return number;
+        exception_masks == 0 && (basepri == 0 || priority < basepri) && preempts
+    }
+
+    /// The exception an SVC instruction takes: SVCall when its priority
+    /// preempts the current execution priority, else HardFault (with
+    /// HFSR.FORCED), as for any synchronous exception that cannot be taken.
+    pub(crate) fn supervisor_call_exception(
+        &self,
+        active: u16,
+        exception_masks: u32,
+        basepri: u8,
+    ) -> u16 {
+        let mut state = self.state.lock().unwrap();
+        let priority = (state.scb[7] >> 24) as u8; // SHPR2.PRI_11
+        if Self::can_preempt(&state, priority, active, exception_masks, basepri) {
+            return 11;
         }
         state.scb[0x2c / 4] |= 1 << 30; // HFSR.FORCED
         3

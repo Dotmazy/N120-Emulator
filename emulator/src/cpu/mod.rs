@@ -9,7 +9,7 @@ use crate::{
     memory::{Bus, CodeSource, MemoryError, WatchpointHit, Watchpoints, Width},
     profiles::CpuType,
 };
-use decode::{Adjust, Alu, Instruction, Operand};
+use decode::{Adjust, Alu, Instruction, Lanes, Operand, Parallel};
 
 #[derive(Clone, Copy)]
 struct Decoded {
@@ -65,6 +65,9 @@ struct Block {
     pc: u32,
     source: CodeSource,
     version: u64,
+    /// `Bus::code_counter` for `source`: checks the version without a
+    /// device call while chaining.
+    counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     entries: Box<[Entry]>,
     runs: u32,
     native: Option<jit::BlockFn>,
@@ -105,6 +108,7 @@ impl Block {
         }
         (!entries.is_empty()).then(|| Self {
             pc,
+            counter: bus.code_counter(source),
             source,
             version,
             entries: entries.into_boxed_slice(),
@@ -274,6 +278,8 @@ const C: u32 = 1 << 29;
 const V: u32 = 1 << 28;
 const T: u32 = 1 << 24;
 const Q: u32 = 1 << 27;
+/// APSR.GE[3:0], one bit per byte lane, set by the plain parallel add/subtracts.
+const GE: u32 = 0xf << 16;
 const PRIMASK: u32 = 1;
 const FAULTMASK: u32 = 2;
 
@@ -367,6 +373,12 @@ pub struct Cpu {
     fpu: [u64; 16],
     fpscr: u32,
     wait_for_event: Option<bool>,
+    /// The local exclusive monitor: the address and size an LDREX tagged, or
+    /// `None` in Open Access. Not saved: a restored core starts in Open
+    /// Access, so an interrupted LDREX/STREX sequence simply retries, which
+    /// the architecture permits at any time.
+    #[serde(skip)]
+    exclusive: Option<(u32, Width)>,
 }
 
 impl Cpu {
@@ -388,6 +400,7 @@ impl Cpu {
             fpu: [0; 16],
             fpscr: 0,
             wait_for_event: None,
+            exclusive: None,
         }
     }
 
@@ -675,39 +688,14 @@ impl Cpu {
         } else if block.runs == BlockCache::HOTTER {
             blocks.compile(index, true);
         }
-        let BlockCache { slots, tlb, .. } = blocks;
-        let block = slots[index].as_mut().unwrap();
+        let block = blocks.slots[index].as_mut().unwrap();
         // Native code runs whole blocks; a block that may need to stop early
         // for the budget or a due interrupt check is interpreted instead.
         let length = block.entries.len() as u64;
-        if let Some(code) = block.native
-            && self.it == 0
-            && budget >= length
-            && bus.due_in() >= length
-        {
-            let mut scratch = 0;
-            tlb.sync(bus);
-            let (scale, fraction) = bus.retire_state();
-            let cpu: *mut Cpu = self;
-            let mut run = jit::Run {
-                // SAFETY: `cpu` is live; the block only uses it through raw pointers.
-                sp: unsafe { (*cpu).stack_pointer() },
-                cycles: bus.cycles_ptr().unwrap_or(&raw mut scratch),
-                scale,
-                fraction,
-                bus,
-                block: &**block,
-                idle_ticks,
-                result: None,
-                tlb: &mut **tlb,
-                access_epoch,
-            };
-            // SAFETY: the code was compiled from this block, and every pointer
-            // in `run` stays valid and unaliased for the call.
-            let processed = unsafe { code(cpu, &mut run) };
-            let result = run.result.take().unwrap_or(Ok(StepOutcome::Executed));
-            return (result, u64::from(processed) - 1);
+        if block.native.is_some() && self.it == 0 && budget >= length && bus.due_in() >= length {
+            return self.run_native_chain(bus, blocks, index, budget, idle_ticks, access_epoch);
         }
+        let block = blocks.slots[index].as_mut().unwrap();
         let budget = budget.clamp(1, block.entries.len() as u64) as usize;
         for (retired, entry) in block.entries[..budget].iter().enumerate() {
             let next = entry.next;
@@ -734,6 +722,113 @@ impl Cpu {
             }
         }
         unreachable!("the last budgeted entry returns")
+    }
+
+    /// Run the native block in slot `index`, then directly every following
+    /// native block `chain_next` admits, without returning to the engine
+    /// loop. Returns like `run_block_inner`: the last block's outcome and the
+    /// instructions retired before the last one.
+    fn run_native_chain(
+        &mut self,
+        bus: &mut Bus,
+        blocks: &mut BlockCache,
+        mut index: usize,
+        budget: u64,
+        idle_ticks: u64,
+        mut access_epoch: u64,
+    ) -> (Result<StepOutcome, CpuError>, u64) {
+        let mut scratch = 0;
+        let (scale, fraction) = bus.retire_state();
+        let cycles = bus.cycles_ptr().unwrap_or(&raw mut scratch);
+        let tlb: *mut jit::Tlb = &mut *blocks.tlb;
+        let cpu: *mut Cpu = self;
+        let mut run = jit::Run {
+            sp: std::ptr::null_mut(),
+            cycles,
+            scale,
+            fraction,
+            bus,
+            block: std::ptr::null(),
+            idle_ticks,
+            result: None,
+            tlb,
+            access_epoch,
+        };
+        let mut processed = 0;
+        loop {
+            let block = blocks.slots[index].as_deref().unwrap();
+            let code = block.native.unwrap();
+            // SAFETY: the TLB is boxed in the cache and not otherwise borrowed.
+            unsafe { (*tlb).sync(bus) };
+            // SAFETY: `cpu` is live; the block only uses it through raw pointers.
+            run.sp = unsafe { (*cpu).stack_pointer() };
+            run.bus = bus;
+            run.block = block;
+            run.access_epoch = access_epoch;
+            // SAFETY: the code was compiled from this block, and every pointer
+            // in `run` stays valid and unaliased for the call.
+            processed += u64::from(unsafe { code(cpu, &mut run) });
+            if let Some(result) = run.result.take() {
+                return (result, processed - 1);
+            }
+            match self.chain_next(bus, blocks, budget - processed) {
+                Some(next) => {
+                    index = next;
+                    access_epoch = bus.access_epoch();
+                }
+                None => return (Ok(StepOutcome::Executed), processed - 1),
+            }
+        }
+    }
+
+    /// The slot of the native block to run next without leaving
+    /// `run_block`, when the generic path would run exactly that block with
+    /// no other work first: no interrupt or wait to handle, no reset, no
+    /// cache invalidation, the cached block still valid and fetchable, and
+    /// its native code allowed by the budget and the next interrupt check.
+    /// Finished background compiles are collected on the generic path.
+    #[inline(always)]
+    fn chain_next(&mut self, bus: &Bus, blocks: &mut BlockCache, budget: u64) -> Option<usize> {
+        if self.it != 0
+            || self.wait_for_event.is_some()
+            || bus.reset_pending()
+            || blocks.epoch != bus.code_epoch()
+            || blocks.compiled >= BlockCache::MAX_COMPILED
+        {
+            return None;
+        }
+        let pc = self.pc();
+        let index = (pc >> 1) as usize & ((1 << BlockCache::SLOT_BITS) - 1);
+        let block = blocks.slots[index].as_deref_mut()?;
+        let length = block.entries.len() as u64;
+        // A due interrupt check (`due_in` below the block length, including
+        // zero) goes back through `take_interrupts`.
+        if block.pc != pc
+            || block.native.is_none()
+            || budget < length
+            || bus.due_in() < length
+            || !match &block.counter {
+                // The same counter `code_valid` reads through the device.
+                Some(counter) => {
+                    counter.load(std::sync::atomic::Ordering::Acquire) == block.version
+                }
+                None => bus.code_valid(block.source, block.version, true),
+            }
+        {
+            return None;
+        }
+        if let Some(privileged) = bus.fetch_context()
+            && block.fetch_checked[usize::from(privileged)] != bus.mpu_epoch()
+        {
+            return None;
+        }
+        block.runs = block.runs.saturating_add(1);
+        if block.runs == BlockCache::HOT {
+            blocks.compile(index, false);
+        } else if block.runs == BlockCache::HOTTER {
+            blocks.compile(index, true);
+        }
+        Some(index)
     }
 
     fn fetch_and_execute<'a>(
@@ -901,6 +996,9 @@ impl Cpu {
                     | Instruction::CompareBranch { .. }
                     | Instruction::Transfer { .. }
                     | Instruction::WideTransfer { .. }
+                    | Instruction::UnprivilegedTransfer { .. }
+                    | Instruction::LoadExclusive { .. }
+                    | Instruction::StoreExclusive { .. }
             )
         {
             self.registers[15] = next_pc;
@@ -987,6 +1085,43 @@ impl Cpu {
                     (false, _) => address,
                 };
                 watchpoints.match_access(bus, address, width, 1, load)
+            }
+            Instruction::UnprivilegedTransfer {
+                base,
+                offset,
+                width,
+                load,
+                ..
+            } => watchpoints.match_access(
+                bus,
+                self.registers[base].wrapping_add(offset),
+                width,
+                1,
+                load,
+            ),
+            Instruction::LoadExclusive {
+                base,
+                offset,
+                width,
+                ..
+            } => watchpoints.match_access(
+                bus,
+                self.registers[base].wrapping_add(offset),
+                width,
+                1,
+                true,
+            ),
+            // Only a store the monitor permits accesses memory.
+            Instruction::StoreExclusive {
+                base,
+                offset,
+                width,
+                ..
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                (self.exclusive == Some((address, width)))
+                    .then(|| watchpoints.match_access(bus, address, width, 1, false))
+                    .flatten()
             }
             Instruction::DualTransfer {
                 base,
@@ -1119,6 +1254,7 @@ impl Cpu {
         self.xpsr = (self.xpsr & !0x1ff) | u32::from(number);
         self.it = 0;
         self.control &= !4;
+        self.exclusive = None;
         bus.ack_exception(number);
         self.sync_core(bus);
         Ok(())
@@ -1159,6 +1295,7 @@ impl Cpu {
             ),
         );
         bus.set_active_exception((self.xpsr & 0x1ff) as u16);
+        self.exclusive = None;
         if !returning_from_nmi {
             self.exception_masks &= !FAULTMASK;
         }
@@ -1325,6 +1462,62 @@ impl Cpu {
                     bus.write(address, width, self.operand_register(reg, pc))?;
                 }
             }
+            Instruction::UnprivilegedTransfer {
+                reg,
+                base,
+                offset,
+                width,
+                load,
+                signed,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                if load {
+                    let value = bus.unprivileged(|bus| bus.read(address, width))?;
+                    let value = match (signed, width) {
+                        (true, Width::Byte) => value as i8 as i32 as u32,
+                        (true, Width::Half) => value as i16 as i32 as u32,
+                        _ => value,
+                    };
+                    self.write(reg, value);
+                } else {
+                    let value = self.registers[reg];
+                    bus.unprivileged(|bus| bus.write(address, width, value))?;
+                }
+            }
+            Instruction::LoadExclusive {
+                reg,
+                base,
+                offset,
+                width,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                // Exclusive accesses fault when unaligned, whatever CCR.UNALIGN_TRP.
+                if !address.is_multiple_of(width.bytes()) {
+                    return Err(CpuError::Misaligned(address));
+                }
+                let value = bus.read(address, width)?;
+                self.exclusive = Some((address, width));
+                self.write(reg, value);
+            }
+            Instruction::StoreExclusive {
+                status,
+                reg,
+                base,
+                offset,
+                width,
+            } => {
+                let address = self.registers[base].wrapping_add(offset);
+                if !address.is_multiple_of(width.bytes()) {
+                    return Err(CpuError::Misaligned(address));
+                }
+                let tagged = self.exclusive == Some((address, width));
+                if tagged {
+                    bus.write(address, width, self.registers[reg])?;
+                }
+                self.exclusive = None;
+                self.write(status, u32::from(!tagged));
+            }
+            Instruction::ClearExclusive => self.exclusive = None,
             Instruction::Address { dst, base, offset } => {
                 let address = self.operand_register(base, pc) & !3;
                 self.write(dst, address.wrapping_add(offset));
@@ -1500,6 +1693,46 @@ impl Cpu {
                 let result =
                     result.wrapping_add(add.map_or(0, |register| self.registers[register]));
                 self.write(dst, result);
+            }
+            Instruction::ParallelArithmetic {
+                op,
+                lanes,
+                signed,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let (result, ge) =
+                    parallel(op, lanes, signed, self.registers[lhs], self.registers[rhs]);
+                if lanes == Lanes::Wrap {
+                    self.xpsr = (self.xpsr & !GE) | ge << 16;
+                }
+                self.write(dst, result);
+            }
+            Instruction::Saturate {
+                dst,
+                src,
+                shift,
+                arithmetic,
+                bits,
+                signed,
+            } => {
+                let value = self.registers[src];
+                let value = if arithmetic {
+                    i64::from((value as i32) >> shift)
+                } else {
+                    i64::from((value << shift) as i32)
+                };
+                let (low, high) = if signed {
+                    (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1)
+                } else {
+                    (0, (1i64 << bits) - 1)
+                };
+                let result = value.clamp(low, high);
+                if result != value {
+                    self.xpsr |= Q;
+                }
+                self.write(dst, result as u32);
             }
             Instruction::SaturatingArithmetic {
                 dst,
@@ -1705,13 +1938,15 @@ impl Cpu {
             Instruction::Break(immediate) => return Ok(StepOutcome::Breakpoint(immediate)),
             Instruction::SupervisorCall => {
                 let vectors = bus.vector_base().ok_or_else(&unsupported)?;
-                if self.faultmask() != 0 {
-                    return Err(self.lock_up((self.xpsr & 0x1ff) as u16, unsupported()));
+                let active = (self.xpsr & 0x1ff) as u16;
+                // At priority -1 or -2 even the HardFault an SVC escalates to
+                // cannot be taken.
+                if self.faultmask() != 0 || matches!(active, 2 | 3) {
+                    return Err(self.lock_up(active, unsupported()));
                 }
-                if self.xpsr & 0x1ff != 0 || self.primask() != 0 {
-                    return Err(unsupported());
-                }
-                self.enter_exception(bus, vectors, 11)?;
+                let exception =
+                    bus.supervisor_call_exception(active, self.exception_masks, self.basepri);
+                self.enter_exception(bus, vectors, exception)?;
             }
             Instruction::Wait { event } => {
                 if bus.vector_base().is_some() && (!event || !bus.take_event()) {
@@ -1895,4 +2130,54 @@ fn shift(op: Alu, value: u32, count: u32, carry: bool) -> (u32, bool) {
         Alu::Rrx => ((u32::from(carry) << 31) | (value >> 1), value & 1 != 0),
         _ => unreachable!("only shift operations reach this function"),
     }
+}
+
+/// A parallel add/subtract on the bytes or halfwords of `lhs` and `rhs`: the result, and the
+/// GE bits (one per byte, both bytes of a halfword together) a plain one sets.
+fn parallel(op: Parallel, lanes: Lanes, signed: bool, lhs: u32, rhs: u32) -> (u32, u32) {
+    let width = if matches!(op, Parallel::Add8 | Parallel::Sub8) {
+        8
+    } else {
+        16
+    };
+    let mask = (1u32 << width) - 1;
+    let lane = |value: u32, index: u32| {
+        let raw = (value >> (index * width)) & mask;
+        if signed {
+            i64::from(((raw << (32 - width)) as i32) >> (32 - width))
+        } else {
+            i64::from(raw)
+        }
+    };
+    let (low, high) = if signed {
+        (-(1i64 << (width - 1)), (1i64 << (width - 1)) - 1)
+    } else {
+        (0, i64::from(mask))
+    };
+    let (mut result, mut ge) = (0, 0);
+    for index in 0..32 / width {
+        let (other, subtract) = match op {
+            Parallel::Asx => (1 - index, index == 0),
+            Parallel::Sax => (1 - index, index == 1),
+            Parallel::Sub8 | Parallel::Sub16 => (index, true),
+            Parallel::Add8 | Parallel::Add16 => (index, false),
+        };
+        let (left, right) = (lane(lhs, index), lane(rhs, other));
+        let value = if subtract { left - right } else { left + right };
+        let out = match lanes {
+            Lanes::Wrap => value,
+            Lanes::Saturate => value.clamp(low, high),
+            Lanes::Halve => value >> 1,
+        };
+        result |= (out as u32 & mask) << (index * width);
+        // Signed lanes and unsigned differences: not negative; unsigned sums: a carry out.
+        if if signed || subtract {
+            value >= 0
+        } else {
+            value > high
+        } {
+            ge |= ((1 << (width / 8)) - 1) << (index * width / 8);
+        }
+    }
+    (result, ge)
 }

@@ -408,6 +408,10 @@ fn native(first: u16, instruction: Option<Instruction>) -> bool {
         Some(Multiply { dst, halfwords, .. }) => dst != 15 && halfwords.is_none(),
         Some(LongMultiply { low, high, .. }) => low != 15 && high != 15,
         Some(Branch { .. } | CompareBranch { .. } | Nop | Exchange { .. }) => true,
+        // PRIMASK only: MRS, MSR and CPSIE/CPSID i (FAULTMASK changes the
+        // core's negative-priority context, so it stays interpreted).
+        Some(ReadSpecial { dst, special: 16 }) => dst != 15,
+        Some(WriteSpecial { special: 16, .. } | InterruptMask { mask: 1, .. }) => true,
         _ => false,
     }
 }
@@ -429,6 +433,10 @@ fn pure(first: u16, instruction: Option<Instruction>) -> bool {
                     | Stack { .. }
                     | Multiple { .. }
                     | WideMultiple { .. }
+                    // These store core state directly rather than in slots.
+                    | ReadSpecial { .. }
+                    | WriteSpecial { .. }
+                    | InterruptMask { .. }
             )
         )
 }
@@ -478,6 +486,8 @@ fn native_it(entries: &[Entry], index: usize, state: u8) -> bool {
 const REGISTERS: i32 = offset_of!(Cpu, registers) as i32;
 const XPSR: i32 = offset_of!(Cpu, xpsr) as i32;
 const IT: i32 = offset_of!(Cpu, it) as i32;
+const EXCEPTION_MASKS: i32 = offset_of!(Cpu, exception_masks) as i32;
+const CONTROL: i32 = offset_of!(Cpu, control) as i32;
 
 fn flags() -> MemFlagsData {
     MemFlagsData::trusted()
@@ -1384,6 +1394,19 @@ impl<'a> Gen<'a> {
                 self.write(dst, result);
             }
             Nop => {}
+            ReadSpecial { dst, .. } => {
+                let masks = self.b.ins().load(I32, flags(), self.cpu, EXCEPTION_MASKS);
+                let primask = self.b.ins().band_imm_s(masks, 1);
+                self.write(dst, primask);
+            }
+            WriteSpecial { src, .. } => {
+                let value = self.register(src);
+                self.write_primask(value);
+            }
+            InterruptMask { disabled, .. } => {
+                let value = self.i32(u32::from(disabled));
+                self.write_primask(value);
+            }
             Exchange { reg, link } => {
                 let value = self.operand(reg, pc);
                 let target = self.jump_target(value, index, pc, left);
@@ -1484,6 +1507,29 @@ impl<'a> Gen<'a> {
 
     /// An instruction covered by an IT block: it runs only when the block's
     /// condition holds, and retires either way.
+    /// `Cpu::write_exception_masks(PRIMASK, value)`: bit 0 of `value` into
+    /// PRIMASK, unless the core is in unprivileged Thread mode. PRIMASK does
+    /// not change the core's bus context, so no `sync_core` is needed, and
+    /// no interrupt can be pending while native code runs, so unmasking
+    /// cannot make one due.
+    fn write_primask(&mut self, value: Value) {
+        let xpsr = self.xpsr();
+        let active = self.b.ins().band_imm_s(xpsr, 0x1ff);
+        let handler = self.b.ins().icmp_imm_s(IntCC::NotEqual, active, 0);
+        let control = self.b.ins().load(I32, flags(), self.cpu, CONTROL);
+        let npriv = self.b.ins().band_imm_s(control, 1);
+        let privileged_thread = self.b.ins().icmp_imm_s(IntCC::Equal, npriv, 0);
+        let allowed = self.b.ins().bor(handler, privileged_thread);
+        let masks = self.b.ins().load(I32, flags(), self.cpu, EXCEPTION_MASKS);
+        let cleared = self.b.ins().band_imm_s(masks, !1);
+        let bit = self.b.ins().band_imm_s(value, 1);
+        let updated = self.b.ins().bor(cleared, bit);
+        let result = self.b.ins().select(allowed, updated, masks);
+        self.b
+            .ins()
+            .store(flags(), result, self.cpu, EXCEPTION_MASKS);
+    }
+
     fn conditional(&mut self, entry: &Entry, index: u32, pc: u32, next: u32, left: u32) {
         let condition = self.condition(self.it >> 4);
         let in_it = self.it;
@@ -2437,6 +2483,53 @@ mod tests {
             state.push(engine.bus().read(address, Width::Word).unwrap());
         }
         (format!("{}", engine.state()), state)
+    }
+
+    /// A hot RAM loop of two native blocks on different pages, chained
+    /// without returning to the engine. Halfway through, the first rewrites
+    /// the second's first instruction once, which chaining must notice.
+    #[test]
+    fn chained_blocks_see_code_rewritten_by_the_previous_block() {
+        let base = Profile::stm32h725vet6().firmware_base;
+        // A at 0x2400_0000: cmp r2, #50; bne skip; strh r5, [r6]; skip: bx r8
+        let a = [0x2a32, 0xd100, 0x8035, 0x4740];
+        // B at 0x2400_1000: adds r4, #1; subs r2, #1; bne.w A; bkpt #1
+        let b = [0x3401, 0x3a01, 0xf47e, 0xaffc, 0xbe01];
+        let mut code = Vec::new();
+        for (register, value) in [(0, 0x2400_0000u32), (9, 0x2400_1000)] {
+            code.extend(wide_move(false, register, value as u16));
+            code.extend(wide_move(true, register, (value >> 16) as u16));
+        }
+        for (base_register, halves) in [(0, &a[..]), (9, &b[..])] {
+            for (index, &half) in halves.iter().enumerate() {
+                code.extend(wide_move(false, 1, half));
+                // strh.w r1, [base, #offset]
+                code.extend([0xf8a0 | base_register, 0x1000 | (index as u16 * 2)]);
+            }
+        }
+        for (register, value) in [
+            (2, 100u32),
+            (5, 0x3402), // adds r4, #2
+            (6, 0x2400_1000),
+            (8, 0x2400_1001),
+            (10, 0x2400_0001),
+        ] {
+            code.extend(wide_move(false, register, value as u16));
+            code.extend(wide_move(true, register, (value >> 16) as u16));
+        }
+        code.push(0x4750); // bx r10
+        let mut image = vec![0; 0x40];
+        image[..4].copy_from_slice(&0x2401_8000u32.to_le_bytes());
+        image[4..8].copy_from_slice(&(base + 0x41).to_le_bytes());
+        image.extend(code.iter().flat_map(|word| word.to_le_bytes()));
+
+        let (native_state, native_values) = run(&image, &[], false);
+        let (reference_state, reference_values) = run(&image, &[], true);
+        assert_eq!(native_state, reference_state);
+        assert_eq!(native_values, reference_values);
+        // 50 iterations add 1, the 50 after the rewrite add 2.
+        assert_eq!(native_values[4], 150);
+        assert_eq!(native_values[2], 0);
     }
 
     #[test]

@@ -48,6 +48,13 @@ pub trait Device: Send {
         None
     }
 
+    /// The shared counter `code_revision` reads, when it is one, so the core
+    /// can check cached code without a device call. It must change exactly
+    /// when `code_revision` does.
+    fn code_revision_counter(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
+
     /// One bus transaction. FIFO devices can override the default word-lane behavior.
     fn read_access(&self, offset: u32, width: Width) -> u32 {
         (self.read(offset & !3) >> ((offset & 3) * 8)) & width.mask()
