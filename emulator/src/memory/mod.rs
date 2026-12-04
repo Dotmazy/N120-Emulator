@@ -1326,6 +1326,14 @@ impl Bus {
         Ok((mapping, offset))
     }
 
+    /// The device counter behind a device code source's version, if any.
+    pub(crate) fn code_counter(&self, source: CodeSource) -> Option<Arc<AtomicU64>> {
+        match source {
+            CodeSource::Page { .. } => None,
+            CodeSource::Device(index) => self.devices[index].code_revision_counter(),
+        }
+    }
+
     pub(crate) fn code_epoch(&self) -> u64 {
         self.code_epoch
     }

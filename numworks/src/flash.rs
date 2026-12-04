@@ -162,14 +162,14 @@ impl Nor {
 
 pub struct SharedNor {
     pub state: Mutex<Nor>,
-    revision: AtomicU64,
+    revision: Arc<AtomicU64>,
 }
 
 impl SharedNor {
     pub fn new(first: &[u8], second: &[u8]) -> Self {
         Self {
             state: Mutex::new(Nor::new(first, second)),
-            revision: AtomicU64::new(0),
+            revision: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -238,6 +238,10 @@ impl Device for MappedNor {
 
     fn code_revision(&self) -> Option<u64> {
         Some(self.nor.revision.load(Ordering::Acquire))
+    }
+
+    fn code_revision_counter(&self) -> Option<Arc<AtomicU64>> {
+        Some(Arc::clone(&self.nor.revision))
     }
 
     fn read(&self, offset: u32) -> u32 {

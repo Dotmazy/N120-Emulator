@@ -65,6 +65,9 @@ struct Block {
     pc: u32,
     source: CodeSource,
     version: u64,
+    /// `Bus::code_counter` for `source`: checks the version without a
+    /// device call while chaining.
+    counter: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     entries: Box<[Entry]>,
     runs: u32,
     native: Option<jit::BlockFn>,
@@ -105,6 +108,7 @@ impl Block {
         }
         (!entries.is_empty()).then(|| Self {
             pc,
+            counter: bus.code_counter(source),
             source,
             version,
             entries: entries.into_boxed_slice(),
@@ -684,39 +688,14 @@ impl Cpu {
         } else if block.runs == BlockCache::HOTTER {
             blocks.compile(index, true);
         }
-        let BlockCache { slots, tlb, .. } = blocks;
-        let block = slots[index].as_mut().unwrap();
+        let block = blocks.slots[index].as_mut().unwrap();
         // Native code runs whole blocks; a block that may need to stop early
         // for the budget or a due interrupt check is interpreted instead.
         let length = block.entries.len() as u64;
-        if let Some(code) = block.native
-            && self.it == 0
-            && budget >= length
-            && bus.due_in() >= length
-        {
-            let mut scratch = 0;
-            tlb.sync(bus);
-            let (scale, fraction) = bus.retire_state();
-            let cpu: *mut Cpu = self;
-            let mut run = jit::Run {
-                // SAFETY: `cpu` is live; the block only uses it through raw pointers.
-                sp: unsafe { (*cpu).stack_pointer() },
-                cycles: bus.cycles_ptr().unwrap_or(&raw mut scratch),
-                scale,
-                fraction,
-                bus,
-                block: &**block,
-                idle_ticks,
-                result: None,
-                tlb: &mut **tlb,
-                access_epoch,
-            };
-            // SAFETY: the code was compiled from this block, and every pointer
-            // in `run` stays valid and unaliased for the call.
-            let processed = unsafe { code(cpu, &mut run) };
-            let result = run.result.take().unwrap_or(Ok(StepOutcome::Executed));
-            return (result, u64::from(processed) - 1);
+        if block.native.is_some() && self.it == 0 && budget >= length && bus.due_in() >= length {
+            return self.run_native_chain(bus, blocks, index, budget, idle_ticks, access_epoch);
         }
+        let block = blocks.slots[index].as_mut().unwrap();
         let budget = budget.clamp(1, block.entries.len() as u64) as usize;
         for (retired, entry) in block.entries[..budget].iter().enumerate() {
             let next = entry.next;
@@ -743,6 +722,113 @@ impl Cpu {
             }
         }
         unreachable!("the last budgeted entry returns")
+    }
+
+    /// Run the native block in slot `index`, then directly every following
+    /// native block `chain_next` admits, without returning to the engine
+    /// loop. Returns like `run_block_inner`: the last block's outcome and the
+    /// instructions retired before the last one.
+    fn run_native_chain(
+        &mut self,
+        bus: &mut Bus,
+        blocks: &mut BlockCache,
+        mut index: usize,
+        budget: u64,
+        idle_ticks: u64,
+        mut access_epoch: u64,
+    ) -> (Result<StepOutcome, CpuError>, u64) {
+        let mut scratch = 0;
+        let (scale, fraction) = bus.retire_state();
+        let cycles = bus.cycles_ptr().unwrap_or(&raw mut scratch);
+        let tlb: *mut jit::Tlb = &mut *blocks.tlb;
+        let cpu: *mut Cpu = self;
+        let mut run = jit::Run {
+            sp: std::ptr::null_mut(),
+            cycles,
+            scale,
+            fraction,
+            bus,
+            block: std::ptr::null(),
+            idle_ticks,
+            result: None,
+            tlb,
+            access_epoch,
+        };
+        let mut processed = 0;
+        loop {
+            let block = blocks.slots[index].as_deref().unwrap();
+            let code = block.native.unwrap();
+            // SAFETY: the TLB is boxed in the cache and not otherwise borrowed.
+            unsafe { (*tlb).sync(bus) };
+            // SAFETY: `cpu` is live; the block only uses it through raw pointers.
+            run.sp = unsafe { (*cpu).stack_pointer() };
+            run.bus = bus;
+            run.block = block;
+            run.access_epoch = access_epoch;
+            // SAFETY: the code was compiled from this block, and every pointer
+            // in `run` stays valid and unaliased for the call.
+            processed += u64::from(unsafe { code(cpu, &mut run) });
+            if let Some(result) = run.result.take() {
+                return (result, processed - 1);
+            }
+            match self.chain_next(bus, blocks, budget - processed) {
+                Some(next) => {
+                    index = next;
+                    access_epoch = bus.access_epoch();
+                }
+                None => return (Ok(StepOutcome::Executed), processed - 1),
+            }
+        }
+    }
+
+    /// The slot of the native block to run next without leaving
+    /// `run_block`, when the generic path would run exactly that block with
+    /// no other work first: no interrupt or wait to handle, no reset, no
+    /// cache invalidation, the cached block still valid and fetchable, and
+    /// its native code allowed by the budget and the next interrupt check.
+    /// Finished background compiles are collected on the generic path.
+    #[inline(always)]
+    fn chain_next(&mut self, bus: &Bus, blocks: &mut BlockCache, budget: u64) -> Option<usize> {
+        if self.it != 0
+            || self.wait_for_event.is_some()
+            || bus.reset_pending()
+            || blocks.epoch != bus.code_epoch()
+            || blocks.compiled >= BlockCache::MAX_COMPILED
+        {
+            return None;
+        }
+        let pc = self.pc();
+        let index = (pc >> 1) as usize & ((1 << BlockCache::SLOT_BITS) - 1);
+        let block = blocks.slots[index].as_deref_mut()?;
+        let length = block.entries.len() as u64;
+        // A due interrupt check (`due_in` below the block length, including
+        // zero) goes back through `take_interrupts`.
+        if block.pc != pc
+            || block.native.is_none()
+            || budget < length
+            || bus.due_in() < length
+            || !match &block.counter {
+                // The same counter `code_valid` reads through the device.
+                Some(counter) => {
+                    counter.load(std::sync::atomic::Ordering::Acquire) == block.version
+                }
+                None => bus.code_valid(block.source, block.version, true),
+            }
+        {
+            return None;
+        }
+        if let Some(privileged) = bus.fetch_context()
+            && block.fetch_checked[usize::from(privileged)] != bus.mpu_epoch()
+        {
+            return None;
+        }
+        block.runs = block.runs.saturating_add(1);
+        if block.runs == BlockCache::HOT {
+            blocks.compile(index, false);
+        } else if block.runs == BlockCache::HOTTER {
+            blocks.compile(index, true);
+        }
+        Some(index)
     }
 
     fn fetch_and_execute<'a>(

@@ -291,7 +291,7 @@ fn tick(calc: &mut Calculator) -> bool {
     true
 }
 
-fn snapshot(
+pub(crate) fn snapshot(
     calc: &Calculator,
     directory: &Path,
     number: usize,
