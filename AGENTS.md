@@ -1,230 +1,157 @@
 # AGENTS.md — Rust STM32 / NumWorks N120 Emulator
 
-## Mission
-
-Continue developing the existing Rust STM32 emulator and NumWorks N120 desktop application. The immediate objective is to make the emulation accurate, consistently fast, stable, and practical to use, then modernize the application into a project-based emulator similar in workflow quality to Dolphin.
-
-**Implement the work in this repository. Do not stop at a plan or a list of recommendations.** Work incrementally, verify each phase, and report measured results. Do not claim that a feature works unless it has been tested. When blocked by platform access, drivers, unavailable devices, or missing repository information, state the limitation clearly and complete the feasible work.
-
-All code, identifiers, comments, tests, and technical documentation must be in English.
-
-## Existing architecture and reference
-
-- Keep the Cargo workspace structure: `emulator/` is a reusable STM32 emulation library; `numworks/` is the NumWorks-specific hardware model and Windows application.
-- The STM32 library must **not** depend on NumWorks, UI frameworks, USB/IP host adapters, or Windows APIs.
-- Put shared hardware behavior in reusable components, NumWorks-specific devices in the NumWorks layer, and platform integrations behind interfaces.
-- Focus on **Windows now**, but design the core and project/session formats so that an Android frontend can be added later without rewriting the emulator.
-- Inspect the older C++ reference at `D:\Document (D)\CPPProjects\N120 Emulator` whenever it can clarify device behavior, LCD timing, USB/IP, boot behavior, Raspberry Pi compatibility, or other implementation details. **Never modify that reference project.** Reimplement relevant behavior in Rust instead of calling into the C++ emulator.
-- Inspect existing source files, `Cargo.toml` files, tests, README, recent work, and current settings before editing. Preserve working features and backward compatibility where practical.
-- Avoid sweeping rewrites without measured justification. Do not substitute fake timing, hardcoded display output, placeholder USB links, or dummy hardware state for functional emulation.
-
-## Working method and priorities
-
-Complete the phases in the order below unless a concrete dependency requires a different order. Fix blocking correctness issues before polishing UI. A later phase must not regress an earlier one.
-
-For each phase:
-1. Reproduce the current behavior, identify the code path, and write down the likely root cause.
-2. Add targeted metrics/tests or a repeatable manual test before changing critical behavior.
-3. Implement the smallest sound fix or optimization, including necessary changes in `emulator/` when appropriate.
-4. Run `cargo fmt`, applicable `cargo clippy`, `cargo test`, and an actual release build; resolve errors and significant warnings introduced by the work.
-5. Compare before/after behavior with the same firmware, settings, target speed, and host conditions.
-6. Keep a short progress record in the final report: implemented, verified, measured, and still unresolved.
-
-Never invent benchmark numbers, root causes, hardware register meanings, GitHub endpoints, or proof of USB compatibility.
-
----
-
-## Phase 1 — Accurate performance instrumentation and stable virtual speed (highest priority)
-
-### Goals
-
-- At a requested **x1.0 virtual speed**, keep the actual speed as close to x1.0 as possible. Current behavior reportedly fluctuates between approximately **x0.8 and x1.2**; reduce short-term oscillation, not just the long-term average.
-- Diagnose an observed slowdown around **x0.6 while booting the stock NumWorks firmware** and around **x0.6 during Raspberry Pi application startup**. Distinguish a real throughput limit from a scheduler/timing bug or firmware waiting on hardware.
-- Permit speed targets below and above x1, plus **Unlimited** (maximum achievable throughput without a speed cap).
-
-### Required investigation
-
-- Separate **requested speed**, **achieved virtual speed**, **effective virtual CPU frequency**, **virtual time**, and **host wall-clock time** in the statistics and implementation.
-- Profile CPU stepping/decoding, Flash/SRAM accesses, peripheral access, timers, interrupts, LCD update work, host rendering, locks, and sleep/spin behavior. Capture time spent running versus waiting.
-- Check that the clock/time model advances consistently based on modeled cycles, that peripherals use the same virtual-time reference, and that instruction costs are not counted twice or ignored.
-- Investigate scheduling jitter, coarse host timers, `sleep` overshoot, UI-thread contention, frame-rate coupling, and slow feedback loops. If useful, implement a bounded virtual-time/cycle budget with measured feedback and high-resolution timing. Avoid unstable aggressive catch-up oscillations.
-- Consider small bounded execution batches, appropriate thread priorities, CPU/UI decoupling, caching, or optimized memory paths **only when benchmark evidence supports them**.
-- If x1 is genuinely impossible during a workload, show the achieved rate accurately. Do not falsify the speed indicator or drop essential emulation work.
-- Measure both longer-term achieved rate and short-window variability (e.g., distribution/percentiles or min/max over stable windows). Make smoothing of the *displayed metric* separate from real scheduler control.
-- Ensure the virtual-speed target does not distort oscillator, timer, interrupt, USB, backlight, or debounce timing relative to virtual time.
-
-### GPU acceleration — strictly conditional
-
-- Investigate whether GPU compute/acceleration would **actually** improve expensive, parallelizable work. GPU texture rendering is a separate concern from offloading CPU/STM32 emulation.
-- Benchmark realistic workloads, including transfers and synchronization overhead. Only add a **Use GPU acceleration** setting if the implementation is supported, measurably faster, and does not degrade correctness or common workloads.
-- If not beneficial or not viable, **do not add the setting**; document the finding instead. CPU instruction execution and highly sequential stateful operations must not be moved to the GPU merely for the sake of using it.
-- Keep a working CPU path and sensible fallback if an optional GPU path is implemented.
-
-### Acceptance checks
-
-- x1 speed is meaningfully more stable across steady-state, stock-firmware boot, Delta, and Raspberry Pi startup workloads when host capacity permits.
-- Report the exact measurement interval and before/after jitter and achieved speeds; distinguish performance bottlenecks from emulation correctness bugs.
-- Unlimited mode removes the speed throttle without corrupting virtual hardware timing.
-
-## Phase 2 — Fix stock firmware boot, Raspberry Pi app freeze, and power-button timing
-
-### Stock NumWorks firmware
-
-- Reproduce the stock firmware problem: initial NumWorks splash/boot is slow and the LCD/backlight switches off unexpectedly soon after startup.
-- Trace reset sequence, MCU clock initialization, power modes, LCD/backlight commands, timers, watchdogs, interrupts, Flash mapping, and any unimplemented or mis-modeled hardware register accesses.
-- Compare behavior with the C++ reference and actual supported firmware paths. Correct the root cause; **do not** force the screen to stay on as a workaround for a bad power-management implementation.
-- Keep support for both stock firmware and custom Delta firmware; avoid special-case hacks that break either.
-
-### Raspberry Pi application inside the calculator
-
-- Reproduce the failure where launching the calculator's Raspberry Pi application freezes the display, virtual speed drops to approximately x0.6, and pressing **Home** unfreezes it.
-- Trace the exact emulated app execution and host interactions. Check blocking firmware loops, SysTick/timers, DMA, USB or serial communication, interrupts, LCD event delivery, and lock contention.
-- Use the older C++ project as a reference. Fix the responsible emulated behavior rather than injecting synthetic Home key presses or bypassing the application.
-
-### Delta power-off / debounce
-
-- Investigate the report that pressing the calculator power button in Delta shuts the screen down but appears to have excessive debounce or latency compared with expected behavior.
-- Measure input edge timing, key matrix scanning, interrupts, emulated cycles, virtual-time delays, and release behavior. Compare with the C++ reference if possible.
-- Fix only if an emulation mismatch is demonstrated. Respect firmware-controlled debounce rather than indiscriminately shortening it.
-
-### Acceptance checks
-
-- Stock firmware boots and does not unexpectedly darken the screen due to emulator bugs.
-- Raspberry Pi application launch does not hang waiting for Home unless the firmware intentionally behaves that way; diagnose and state any remaining external dependency.
-- Power-button press/release transitions and associated timing follow the hardware/firmware model.
-- Repeat the same workloads at x1 and Unlimited; no regression to Delta boot.
-
-## Phase 3 — Repair USB/IP and implement one-click virtual USB
-
-### Existing failure
-
-- The existing USB/IP server reportedly starts, but attaching from a USB/IP client fails. Reproduce the exact client error, log the handshake and protocol path, and determine whether the problem lies in enumeration, import/attach protocol, descriptors, endpoint handling, device state, Windows driver integration, or lifecycle management.
-- Compare the former C++ emulator's known USB solution and supported workflows. Reuse the protocol knowledge, not the C++ binary.
-
-### Required user experience
-
-Provide two distinct actions/modes:
-
-1. **Connect to this PC**: one-click workflow that starts the necessary server/device bridge, establishes the supported Windows connection, and exposes the calculator as a usable virtual USB device. The button must reflect real connected/disconnected status; handle clean disconnect and reconnect.
-2. **Server only**: start/stop the USB/IP server without automatically attaching locally, so an external client or another computer can connect.
-
-- Do not claim one-click operation if it still silently requires an uninstalled Windows kernel driver or manual configuration. Where an authorized driver/install step is necessary, detect it, explain it in the UI, and offer a controlled setup flow; never bypass OS security or secretly install privileged software.
-- Handle port conflicts, reconnects, device resets, disconnect races, endpoint stalls, and failed imports without freezing the emulated CPU or UI.
-- Preserve the existing **base power state** (`Disconnected` or `Charging`). An active virtual USB data connection temporarily overrides it with PC-connected USB state; disconnecting must restore the previous base state.
-- Keep USB emulation separate from Windows USB/IP/virtual-device implementation for future Android support.
-- Provide useful debug logs for USB attach failures. Test with real client tooling when accessible; if no usable driver/client is available, clearly identify what was not verified.
-
-### Acceptance checks
-
-- Server-only mode accepts supported USB/IP client attach requests when tested with a compatible client.
-- One-click mode completes a real host attachment and firmware-visible enumeration on a supported, correctly configured Windows system.
-- Attach/detach maintains accurate firmware-visible USB state, does not lose the prior Charging/Disconnected setting, and does not hang the app.
-
-## Phase 4 — GDB remote debugging server
-
-- Add a configurable **GDB Remote Serial Protocol (RSP)** server (typically local TCP), disabled by default.
-- Implement at minimum: attach/status, stop and continue, single-step, read/write registers, read/write memory through proper emulated address maps, breakpoints, and clean detach/disconnect. Add watchpoints where correctly supported.
-- Report correct ARM architecture/register layout and Thumb execution state for the emulated MCU, and use hardware-accurate exception/stop reasons where available.
-- Coordinate with the scheduler so pause, stepping, breakpoints, and GUI controls never race the CPU or corrupt in-flight peripheral state.
-- Ensure Flash write operations honor the existing modeled Flash semantics rather than silently treating Flash as unrestricted RAM.
-- Bind locally by default; exposing a debugger on the network must be an explicit, clearly indicated choice.
-- Test using an actual GDB client where possible. Document a minimal connection and debug example.
-
-## Phase 5 — Professional project-based desktop UI (Dolphin-inspired workflow)
-
-Redesign the Windows interface into a coherent emulator application, **inspired by Dolphin's usability and library workflow, not a pixel-for-pixel copy**.
-
-### Launch/library view
-
-- On launch, show a library of NumWorks **projects** instead of immediately entering a running calculator.
-- Each project has a clear name, firmware selection, hardware/LCD configuration, boot mode, settings, and persistent state.
-- Make it easy to **create, import, open, rename, duplicate, and delete** projects (with confirmation for destructive operations).
-- Support recent projects and sensible empty-state messaging.
-- Ensure external/internal Flash and RAM modifications belong to the correct project, with no cross-project contamination.
-- Preserve or migrate existing saved sessions; avoid silent data loss.
-
-### Running-emulator view
-
-- Clean visual hierarchy, prominent calculator display, responsive buttons, intuitive run/pause/reset controls, and easy access to projects and settings.
-- Add an optional **Always-On Display** behavior setting, with a clearly documented meaning: a host-side option to keep the emulator screen visible even when firmware backlight/display state would hide it, **without changing emulated hardware state**. Make it visibly distinguishable from the actual firmware-driven display state.
-- Add a configurable **statistics overlay (OSD)** that can be shown/hidden. Include actual virtual speed vs target, FPS, LCD update rate when available, effective virtual CPU frequency, and optional virtual time/backlight/LED diagnostics.
-- Ensure **target speed** supports custom multipliers and **Unlimited**.
-- Keep accessible existing options: display smoothing, keyboard mapping, theme (dark/light), CPU lock-up pause, screenshots, USB controls, and LCD/LED diagnostics where already implemented.
-- Keep layout smooth at normal, accelerated, and paused emulation speeds; UI rendering must not determine CPU execution speed.
-
-### Project persistence and sessions
-
-- A project must persist mutable **internal Flash, external Flash, and RAM**, plus necessary MCU/CPU/peripheral state to resume correctly.
-- Define a stable project format and path structure, and retain the existing **single-file session snapshot** capability. Clearly differentiate **project data** from **exportable/importable save-state snapshots**.
-- Safely flush writes, use atomic saves or journaling for critical state, and guard against partial/corrupt files. Version formats and provide migration where needed.
-- Auto-save on clean exit and optionally during operation as configured. Restoring a running session must not blindly restore OS handles or live USB host connections.
-- Make project-level preferences explicit vs application-wide preferences.
-
-### Acceptance checks
-
-- Projects open in a reproducible state; modifying one project cannot change another.
-- Existing session files remain loadable or are handled through a clear migration mechanism.
-- Settings and OSD changes function while the emulator is running without a stall.
-
-## Phase 6 — GitHub-based update system
-
-Build a robust, secure, non-blocking updater for the **Windows application**. Do not invent a repository address; use an existing repository setting/configuration if present, otherwise expose a configurable GitHub repository/release endpoint.
-
-### Three update policies
-
-1. **Automatic**: on app launch, check the configured GitHub release source. If a compatible newer release exists, verify and install it **before opening/running a project**, using an appropriate safe replacement/restart flow.
-2. **Prompt**: on app launch, check for a compatible newer release and ask the user whether to install it. If declined, continue normally.
-3. **Disabled**: do **not** fetch update information at startup.
-
-### Reliability and security
-
-- Network timeouts, DNS failures, firewalls, VPN/router blocks, GitHub unavailability, and malformed network responses must **never block application startup**. On check failure, **continue silently with the currently installed application**: no popup, warning, or intrusive notification. Internal debug logs are acceptable.
-- Use a short, bounded and asynchronous check; never freeze the UI. Avoid blocking project launch indefinitely while waiting for the network.
-- Only consider compatible platform/architecture builds and compare actual versions correctly (e.g., semantic versioning, when used).
-- Verify update authenticity/integrity using trustworthy release provenance and signatures or an equivalent robust verification design; use staging and atomic replacement/rollback rather than overwriting a running executable in place.
-- Never run unsigned/untrusted downloads, issue unapproved administrator escalation, or silently install unrelated software.
-- Provide a manual **Check for Updates** action that can show meaningful feedback on request; the silent-failure rule above specifically applies to startup checks.
-- Keep update policy in application preferences, not per-project state.
-
-### Acceptance checks
-
-- Disabled startup performs no update request.
-- Offline/blocked GitHub startup opens normally without a warning or delay beyond the bounded check path.
-- Prompt mode does not install without consent; Automatic mode handles a verified compatible release safely.
-
-## Phase 7 — Optional application installation helper (lower priority)
-
-Only after virtual USB is demonstrably functional, evaluate adding **Install Application** to simplify deploying calculator applications through the same supported USB/transfer mechanism used by the relevant firmware.
-
-- Inspect the C++ emulator and existing supported installation protocols/tools.
-- Detect compatibility and provide clear transfer progress/errors.
-- Avoid pretending that applications are installed when only a file has been copied or a USB flag changed.
-- Do not delay priority phases to implement this feature. If the protocol is not yet understood, leave a documented follow-up rather than a fake UI button.
-
----
-
-## Cross-cutting technical rules
-
-- Preserve real STM32/NumWorks hardware semantics, particularly boot, LCD/backlight, Flash writes, IRQs, peripheral timing, USB, and power-button behavior.
-- Keep guest virtual time distinct from host elapsed time; pausing/single-stepping and speed limits must behave consistently.
-- Prefer measured fixes over speculative optimizations. Document benchmark environment and use release builds for performance tests.
-- Maintain a clean separation among `emulator/` (generic MCU), NumWorks hardware, desktop UI, and Windows host integrations.
-- No hardcoded fake controller/gamma/LED/backlight statistics. Display diagnostics must reflect real emulated state.
-- Favor explicit recoverable errors rather than crashes, except for the intentionally silent background startup-update failure policy.
-- Add tests for timing model, state persistence, USB state transitions, CPU debugger operations, update policies, and other bugs whenever feasible.
-- Avoid new dependencies unless they solve a concrete problem and are compatible with the intended cross-platform core.
-- Do not modify the old C++ reference project.
-- Keep generated artifacts, driver binaries, firmware blobs, and user project files out of version control unless they are legitimately part of the repository.
-
-## What to report at the end of the task
-
-Provide a concise development report covering:
-
-1. Which phases and subfeatures are complete, partial, or blocked.
-2. The specific causes found for x1 jitter, stock-firmware screen-off, Raspberry Pi app freeze, power-button latency, and USB/IP attach failure (only if verified).
-3. Measured before/after virtual-speed stability and boot throughput, with test conditions.
-4. Real USB, GDB, save/restore, project library, and update scenarios actually tested.
-5. Any Windows driver, external GDB, firmware, or GitHub release setup still required.
-6. The next highest-priority actionable steps.
-
-**Start with Phase 1 and Phase 2 diagnosis, then repair Phase 3 USB, before undertaking the large UI and updater changes. Keep implementing as much of the requested roadmap as can be safely completed and tested in the current working session.**
+## What this project is
+
+A Cargo workspace containing a Rust STM32 (Cortex-M0/M7) emulator and a NumWorks N120
+calculator emulator built on top of it. It boots unmodified, user-supplied calculator
+firmware (stock NumWorks Epsilon, Delta, other custom builds) and emulates the hardware it
+touches closely enough for firmware to run: LCD, backlight, keyboard matrix, external NOR
+Flash, internal Flash controller, timers, RTC, USB device controller, and power modes.
+
+| Crate | Path | Role |
+| --- | --- | --- |
+| `stm32-emulator` | `emulator/` | Reusable MCU library: Thumb/Thumb-2 interpreter with a Cranelift JIT for hot blocks (`cpu/`), bus and memory permissions (`memory/`), device trait and generic peripherals (`peripherals/`), MCU profiles (`profiles/`), execution/pacing (`engine.rs`), snapshots (`snapshot.rs`), perf sampling (`perf.rs`). Ships the `stm32-emulator` CLI debugger (`src/bin/`). Default workspace member. |
+| `numworks` | `numworks/` | N120 board model (`board.rs`, `lcd.rs`, `backlight.rs`, `keyboard.rs`, `flash.rs`, `usb.rs`, `timer.rs`, `rtc.rs`, `exti.rs`, …) plus the desktop app for Windows and Linux (eframe/glow): project library (`projects.rs`), UI (`desktop.rs`), emulation thread and pacing (`desktop_runner.rs`), USB/IP server (`usb_ip.rs`), local virtual-USB attach (`local_usb/`), GDB RSP server (`gdb.rs`), updater (`updates/`), DfuSe parsing (`dfuse.rs`), headless benchmark (`bench.rs`). |
+| `n120-android` | `android/` | Static library + Java/JNI shell packaging the same board as an offline APK (`android/build-apk.ps1`). |
+
+`README.md` is the user-facing reference (features, CLI flags, file formats, memory maps,
+instruction coverage, platform setup). Read the relevant README section before changing a
+feature, and update it when behavior or flags change.
+
+## Architecture rules
+
+- `emulator/` must not depend on NumWorks, UI frameworks, USB/IP, or OS-specific APIs.
+  Generic MCU behavior goes there; N120-specific devices go in `numworks/`; host/OS
+  integrations (Windows, Linux, Android) sit behind interfaces (`desktop_host/`,
+  `local_usb/`, `updates/` each have `windows.rs` / `linux.rs`).
+- The board model (`numworks::Calculator`) has no GUI or OS dependencies so the desktop,
+  headless tools, and Android share it.
+- Guest virtual time is distinct from host wall-clock time. The board time base is a fixed
+  64 MHz tick clock; peripherals derive timing from it and from firmware-programmed clock
+  trees, never from host time. Speed limits, pause, and single-step must not distort
+  guest-visible timing. Unlimited mode only removes the host throttle.
+- Session format (`.n120`, `N120SESS` header + CRC, bincode payload with nested
+  `STM32SAV`) is versioned and must stay byte-identical across platforms (CI checks
+  this). Bump the version and add migration when changing serialized state.
+- Project data (`project.json` + `session.n120` per project directory) is distinct from
+  exportable single-file save states. Saves are atomic (temp file + flush + rename).
+
+## Engineering rules
+
+- Preserve real STM32/NumWorks hardware semantics: boot, LCD/backlight, Flash writes,
+  IRQs, peripheral timing, USB, power button. Never fake timing, hardcode display output,
+  inject synthetic key presses, force the screen on, or report invented diagnostics to
+  work around a bug — find the mis-modeled hardware instead.
+- Support both stock and Delta firmware; avoid firmware-specific hacks that break either.
+- Prefer measured fixes over speculative optimizations. Use release builds for
+  performance work and report the firmware, speed target, measurement window, and host.
+- Never invent benchmark numbers, register meanings, root causes, endpoints, or proof of
+  USB compatibility. If something was not verified (no driver, no firmware, no hardware),
+  say so.
+- Avoid new dependencies unless they solve a concrete problem and keep the core portable.
+- Keep firmware blobs, driver binaries, generated artifacts, and user project files out of
+  version control.
+- All code, identifiers, comments, tests, and docs are in English.
+
+## Build
+
+```sh
+cargo build --workspace                       # everything (debug)
+cargo build --release -p numworks             # desktop app
+cargo run --release -p numworks               # open the project library
+cargo run --release -p numworks -- INTERNAL.bin EXTERNAL.bin   # open with firmware
+cargo build --release -p numworks --features performance-profile  # host-side sampler
+bash linux/build.sh                           # packaged Linux release under target/dist/
+```
+
+Linux needs the packages listed in README (“NumWorks N120 on Linux”). Firmware is never
+in the repo; ask the user for paths when a check needs it.
+
+## Verifying changes
+
+Run what CI runs (`.github/workflows/desktop.yml`) before considering work done:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --workspace --all-targets
+cargo test --locked --workspace
+cargo build --locked --release -p numworks
+```
+
+Desktop UI smoke test (opens, renders, exits; works headless under `xvfb-run` or a
+headless Weston as in CI):
+
+```sh
+cargo run -p numworks -- --window-smoke
+N120_LIBRARY_SMOKE=1 N120_SMOKE_PANEL=diagnostics N120_SMOKE_THEME=light \
+  N120_SMOKE_SIZE=900x640 N120_SMOKE_SCALE=1.5 N120_SMOKE_SCREENSHOT=/abs/path/shot.png \
+  cargo run -p numworks -- --window-smoke [INTERNAL.bin EXTERNAL.bin]
+```
+
+With firmware paths, the smoke run also verifies a guest frame with the backlight on.
+
+Add unit tests next to the code (`numworks/src/board/tests.rs` for board behavior,
+`emulator/tests/emulator.rs` for the library). Tests that need firmware, drivers, or OS
+privileges are `#[ignore]` and driven by environment variables:
+
+| Ignored test | Requirement |
+| --- | --- |
+| `raspberry_pi_app_presents_a_bulk_usb_frame` | `N120_USB_PI_FIXTURE=<dir with Delta internal.bin + external.bin>` |
+| `windows_importer_connects_disconnects_and_reconnects` | Windows + usbip-win2, `N120_USB_CDC_FIXTURE` |
+| `linux_importer_attaches_and_reconnects` | Linux `usbip` + `vhci_hcd` + polkit, `N120_USB_CDC_FIXTURE` |
+| `benchmark_periodic_project_checkpoint` | `N120_PROJECT_BENCH_FIRMWARE=<dir with stock firmware>` |
+| `local_dfuse_files_install_exact_bytes_and_restore_from_sessions` | `N120_DFUSE_FIXTURES=<path list of .dfu files>` |
+
+Run them with
+`cargo test --release -p numworks --bin numworks <name> -- --ignored --nocapture`.
+`N120_SESSION_FIXTURE_OUT` / `N120_SESSION_FIXTURE_IN` export/compare the session
+portability fixture.
+
+## Debugging tools
+
+Headless commands (all accept a `.dfu` in place of `INTERNAL.bin`; use `-` for no external image):
+
+| Command | Use |
+| --- | --- |
+| `numworks --probe INTERNAL.bin EXTERNAL.bin [INSTRUCTIONS]` | Bounded run; reports PC, stop reason, instruction count, LCD writes. `N120_PROBE_TRACE_STEPS=N` appends an instruction trace (cycles, PC, opcode, exception, registers). |
+| `numworks --exercise INTERNAL.bin EXTERNAL.bin OUTDIR KEY…` | Boots, replays key presses, saves LCD PNGs per step, and logs backlight/LED/LCD-power samples. Tune with `N120_EXERCISE_BOOT_INSTRUCTIONS`, `_BOOT_LCD_WRITES`, `_OBSERVE_SECONDS`, `_SPEED`, `_PRESS_CYCLES`, `_RELEASE_CYCLES`, `_KEYBOARD`, `_SECTOR3`, `_WATCH` (guest addresses to sample). |
+| `numworks --bench INTERNAL.bin [EXTERNAL.bin] [--boot S] [--seconds S] [--keys …] [--speed X] [--window MS] [--screens DIR]` | Repeatable throughput benchmark defined in guest time; compare builds with identical options. |
+| `numworks --usb-probe INTERNAL.bin EXTERNAL.bin [INSTRUCTIONS]` | Exercises endpoint zero directly (`N120_USB_PROBE_SEQUENCE=1` also fetches the configuration descriptor). |
+| `numworks --usbip-serve INTERNAL.bin EXTERNAL.bin [PORT]` | Headless USB/IP server (default loopback:3240). |
+| `numworks --gdb-serve INTERNAL.bin EXTERNAL.bin 127.0.0.1:3333` | Headless GDB RSP server; connect with `arm-none-eabi-gdb` / `gdb-multiarch` and `target remote`. |
+| `stm32-emulator [--mcu …] [--profile …] firmware.bin` | Interactive library-level debugger (`step`, `regs`, `run`, `wait`, `read32`, `write8`, `speed`, `map`). |
+
+Tracing and measurement switches:
+
+- `N120_PACE_BENCH=1|0.5|unlimited` with `--window-smoke` — six seconds of per-window CSV
+  on stderr: achieved multiplier, CPU time, instructions, PC, LCD writes, backlight,
+  USB service time, sleep requested/actual, and GUI/worker lock contention. Use it for
+  any change touching pacing, the emulation thread, or the UI.
+  `N120_PACE_DEFAULT_QOS=1` skips the Windows foreground-priority tweak for comparison.
+- `--features performance-profile` — host-time breakdown of fetch/decode/execute,
+  interrupts, waits, memory/peripheral dispatch, LCD and timer callbacks (device and
+  memory times overlap CPU time; don't sum them).
+- `N120_USBIP_TRACE=1` — USB/IP handshake and transfer log. `N120_USB_REG_TRACE=1` — guest
+  writes to USB controller/EP0 registers with virtual timestamps.
+- In the GUI: **Tools → Diagnostics** (registers, memory reads, virtual vs host time,
+  guest CPU clock, external Flash export), **LCD diagnostics**, the statistics overlay,
+  and **Tools → Connections** for USB status.
+- Updater test hooks: `N120_UPDATE_SKIP_STARTUP`, `N120_UPDATE_READY`, `N120_VERIFY_EXECUTABLE`.
+
+Ad-hoc `eprintln!`/env-gated traces are fine while investigating, but remove them (or turn
+them into a documented, named switch) before finishing.
+
+## Reporting
+
+When finishing a task, state what was implemented, what was actually verified (which
+commands, firmware, platform, speed target), measured before/after numbers with test
+conditions, and what remains unverified or blocked (missing firmware, drivers, GDB client,
+second host, etc.).
+
+## Known open areas
+
+See README for the authoritative list. Notable gaps: isochronous USB transfers;
+end-to-end `.nwa` application installation over USB; Linux update provenance relies on
+HTTPS only; timer capture/compare, DMA, cache/MPU, advanced LCD gamma/orientation, and
+oscillator startup timing are limited; option-byte programming beyond boot addresses and
+the genuine STM32 ROM bootloader are unverified.
