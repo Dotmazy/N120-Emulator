@@ -186,6 +186,11 @@ impl Matrix {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn pressed(&self) -> u64 {
+        self.pressed
+    }
+
     pub fn release_all(&mut self) {
         let power_held = self.pressed & (1 << POWER_SWITCH.index()) != 0;
         self.pressed = 0;

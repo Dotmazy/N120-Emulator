@@ -968,6 +968,78 @@ fn firmware_aircr_reset_restarts_the_board_before_the_next_instruction() {
 }
 
 #[test]
+fn firmware_reset_keeps_board_time_monotonic_and_physical_keys_held() {
+    let mut calc = Calculator::boot(&firmware(
+        &[0x4800, 0x4900, 0x6001, 0xbe00], // Load AIRCR and key, store, then BKPT.
+        &[(0, 0xe000_ed0c), (1, 0x05fa_0004)],
+    ))
+    .unwrap();
+    let ok = Key::new(4).unwrap();
+    calc.key(ok, true);
+    calc.set_speed(0);
+    calc.run(Some(3)).unwrap();
+    let before = calc.cycles();
+    assert!(calc.tick().is_none());
+    assert_eq!(calc.reset_generation(), 1);
+    // The reset happened after three retired instructions; board time, which
+    // devices outside the reset domain and host input deadlines rely on,
+    // must not jump back to zero.
+    assert!(
+        calc.cycles() >= before + 3,
+        "{} < {before} + 3",
+        calc.cycles()
+    );
+    // SysTick's clock domain restarts with the core.
+    assert_eq!(calc.read_memory(0xe000_e018, Width::Word).unwrap(), 0);
+    // The key matrix is outside the MCU and the key is still held.
+    assert_ne!(calc.keyboard.lock().unwrap().pressed() & (1 << 4), 0);
+}
+
+#[test]
+fn standby_entry_stops_driving_gpio_outputs_until_the_wake_reset() {
+    let mut calc = Calculator::boot(&firmware(&[0xbf20, 0xbf20, 0xbe00], &[])).unwrap();
+    let pwr = 0x5802_4800;
+    let gpio_d = 0x5802_0c00;
+    let write = |calc: &mut Calculator, addr, value| {
+        calc.engine
+            .bus_mut()
+            .write(addr, Width::Word, value)
+            .unwrap();
+    };
+    write(&mut calc, 0x5802_44e0, 0x7ff); // GPIO clocks
+    let mode = calc.read_memory(gpio_d, Width::Word).unwrap();
+    write(&mut calc, gpio_d, (mode & !(3 << 6)) | (1 << 6)); // PD3 output
+    write(&mut calc, gpio_d + 0x14, 1 << 3); // Backlight enable high
+    assert!(calc.backlight());
+
+    // An ordinary sleep keeps the outputs driven.
+    let boot_pc = calc.engine().cpu().pc();
+    calc.step().unwrap();
+    calc.step().unwrap();
+    assert!(calc.engine().cpu().is_waiting_for_interrupt_or_event());
+    assert!(calc.backlight());
+
+    write(&mut calc, 0xe000_ed10, 4); // SLEEPDEEP
+    write(&mut calc, pwr + 0x10, 7); // Standby in all domains
+    write(&mut calc, pwr + 0x28, 0x0002_0001); // WKUP1, rising edge
+    calc.step().unwrap();
+    assert!(!calc.backlight());
+    assert_eq!(calc.read_memory(gpio_d + 0x14, Width::Word).unwrap(), 0);
+    // A session saved in Standby restores with the outputs released.
+    let restored = Calculator::load_session(&calc.save_session().unwrap()).unwrap();
+    assert!(!restored.backlight());
+
+    let switch = Key::new(8).unwrap();
+    calc.key(switch, true);
+    assert_eq!(calc.engine().cpu().pc(), boot_pc);
+    assert!(!calc.engine().cpu().is_waiting_for_interrupt_or_event());
+    assert_ne!(
+        calc.keyboard.lock().unwrap().pressed() & (1 << switch.index()),
+        0
+    );
+}
+
+#[test]
 fn rtc_calendar_and_backup_registers_survive_reset_and_session_restore() {
     let mut calc = Calculator::boot(&firmware(&[0xe7fe], &[])).unwrap();
     for (address, value) in [

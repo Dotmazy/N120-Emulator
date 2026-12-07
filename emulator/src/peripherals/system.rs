@@ -837,9 +837,10 @@ impl Device for System {
     }
 
     fn reset(&mut self) {
-        self.cycles.store(0, Ordering::Relaxed);
+        let now = self.cycles.load(Ordering::Relaxed);
         let mut state = self.state.lock().unwrap();
         *state = Registers::new(self.vector_base);
+        state.systick_clock.board_origin = now;
         self.reset_requested.store(false, Ordering::Relaxed);
         self.publish_fp(&state);
         self.update_interrupt_check(&state);

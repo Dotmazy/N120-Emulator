@@ -29,6 +29,7 @@ pub(crate) struct Machine {
     pub ui_wait: Duration,
     pub ui_lock_held: Duration,
     pub worker_lock_wait: Duration,
+    pub generation: u64,
 }
 
 #[derive(Default)]
@@ -181,16 +182,16 @@ impl Machine {
         }
         let servicing = self.usb_ip.is_some() || self.gdb.is_some();
         let deadline = Instant::now() + Duration::from_micros(500);
-        let mut generation = calc.reset_generation();
+        if self.generation != calc.reset_generation() {
+            self.generation = calc.reset_generation();
+            if let Some(server) = &mut self.usb_ip {
+                server.disconnect_for_reset(calc);
+            }
+        }
         loop {
             if let Some(server) = &mut self.usb_ip {
                 let start = benchmark.then(Instant::now);
-                if generation == calc.reset_generation() {
-                    server.service(calc);
-                } else {
-                    server.disconnect_for_reset(calc);
-                    generation = calc.reset_generation();
-                }
+                server.service(calc);
                 if let Some(start) = start {
                     self.usb_service += start.elapsed();
                 }
@@ -203,8 +204,12 @@ impl Machine {
             if let Some(start) = start {
                 self.execution += start.elapsed();
             }
-            if generation != calc.reset_generation() {
-                continue;
+            if self.generation != calc.reset_generation() {
+                self.generation = calc.reset_generation();
+                if let Some(server) = &mut self.usb_ip {
+                    server.disconnect_for_reset(calc);
+                }
+                return Some(Duration::ZERO);
             }
             if delay != Some(Duration::ZERO) || Instant::now() >= deadline {
                 return if servicing {
@@ -213,6 +218,49 @@ impl Machine {
                     delay
                 };
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use numworks::{Calculator, Firmware};
+
+    use super::*;
+
+    /// Internal Flash whose reset handler requests a system reset at once.
+    fn rebooting_firmware() -> Firmware {
+        let code: [u16; 4] = [0x4801, 0x4902, 0x6001, 0xe7fe]; // AIRCR <- VECTKEY | SYSRESETREQ
+        let internal = 0x2405_0000u32
+            .to_le_bytes()
+            .into_iter()
+            .chain(0x0800_0009u32.to_le_bytes())
+            .chain(code.into_iter().flat_map(u16::to_le_bytes))
+            .chain(0xe000_ed0cu32.to_le_bytes())
+            .chain(0x05fa_0004u32.to_le_bytes())
+            .collect();
+        Firmware {
+            internal,
+            ..Firmware::default()
+        }
+    }
+
+    #[test]
+    fn firmware_reboots_end_the_batch_so_the_ui_can_take_the_lock() {
+        let mut calc = Calculator::boot(&rebooting_firmware()).unwrap();
+        calc.set_speed(0);
+        calc.run(None).unwrap();
+        let mut machine = Machine {
+            calc: Some(calc),
+            ..Machine::default()
+        };
+        for expected in 1..=3 {
+            let started = Instant::now();
+            assert_eq!(machine.advance(false), Some(Duration::ZERO));
+            assert!(started.elapsed() < Duration::from_secs(1));
+            let calc = machine.calc.as_ref().unwrap();
+            assert_eq!(calc.reset_generation(), expected);
+            assert!(calc.engine().is_running());
         }
     }
 }

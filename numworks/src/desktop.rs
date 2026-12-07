@@ -2136,7 +2136,9 @@ impl Desktop {
         if self.view.loaded {
             if self.frame.is_some() && self.respect_backlight && !self.always_on {
                 let alpha = ((1.0 - self.view.backlight_fraction) * 190.0).round() as u8;
-                if alpha != 0 {
+                if !self.view.backlight_on {
+                    painter.rect_filled(lcd, 0, LCD_OFF);
+                } else if alpha != 0 {
                     painter.rect_filled(lcd, 0, Color32::from_black_alpha(alpha));
                 }
             }
