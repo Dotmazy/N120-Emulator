@@ -174,9 +174,9 @@ impl Device for Rtc {
 
     fn reset(&mut self) {
         let mut regs = self.state.lock().unwrap();
+        regs.advance(self.clock.ticks());
         regs.unlocked = false;
         regs.write_key = 0;
-        regs.last_cycle = 0;
     }
 
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {
@@ -252,6 +252,9 @@ impl Device for RtcRcc {
         self.rtc.select_clock(backup);
         self.rcc.reset();
         self.rcc.write(BDCR, backup, u32::MAX);
+        Self::sync_clocks(&self.interrupts, &self.timers, |register| {
+            self.rcc.read(register)
+        });
     }
 
     fn save_state(&self) -> Result<Vec<u8>, SnapshotError> {

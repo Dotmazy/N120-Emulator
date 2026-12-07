@@ -284,7 +284,7 @@ packages. Mesa provides OpenGL where a hardware driver is unavailable.
 
 ```sh
 sudo apt-get install build-essential pkg-config libwayland-dev libx11-dev \
-    libxkbcommon-dev libegl-dev libgl-dev libgl1-mesa-dri curl openssl
+    libxkbcommon-dev libxkbcommon-x11-0 libxcursor1 libxrandr2 libxi6 libegl-dev libgl-dev libgl1-mesa-dri curl openssl
 bash linux/build.sh
 ```
 
@@ -295,7 +295,7 @@ entry and icon under `share/`. Run the raw executable directly or extract the
 archive into your user prefix, for example `~/.local`. For the launcher to find
 `numworks`, its `bin` directory must be on your desktop session's `PATH`.
 The standard package targets glibc systems. The CI artifacts are built on Ubuntu
-24.04. AppImage packaging is currently unavailable.
+22.04 and need glibc 2.35 or newer. AppImage packaging is currently unavailable.
 
 ```sh
 cargo run --locked --release -p numworks

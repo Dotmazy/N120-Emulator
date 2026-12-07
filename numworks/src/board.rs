@@ -158,6 +158,7 @@ pub struct Calculator {
     reset_generation: u64,
     boot_image_sizes: [usize; 2],
     usb_power: UsbPower,
+    standby_outputs_released: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -438,6 +439,7 @@ impl Calculator {
             reset_generation: 0,
             boot_image_sizes: [firmware.internal.len(), firmware.system_rom.len()],
             usb_power: UsbPower::Disconnected,
+            standby_outputs_released: false,
         })
     }
 
@@ -458,7 +460,9 @@ impl Calculator {
     }
     pub fn step(&mut self) -> Result<(), &'static str> {
         self.engine.step()?;
-        self.apply_firmware_reset();
+        if !self.apply_firmware_reset() {
+            self.enter_standby();
+        }
         Ok(())
     }
     pub fn reset(&mut self) -> Result<(), stm32_emulator::cpu::CpuError> {
@@ -530,7 +534,7 @@ impl Calculator {
         ) {
             return false;
         }
-        if let Err(error) = self.hardware_reset(self.boot_mode) {
+        if let Err(error) = self.reset_board(self.boot_mode, None) {
             self.engine.report_reset_failure(error.to_string());
         }
         true
@@ -538,7 +542,9 @@ impl Calculator {
 
     /// Simulate the board reset button, sampling BOOT0 and retaining mapped memory.
     pub fn hardware_reset(&mut self, mode: BootMode) -> Result<(), Box<dyn Error>> {
-        self.reset_board(mode, None)
+        self.reset_board(mode, None)?;
+        self.release_keys();
+        Ok(())
     }
 
     fn reset_board(
@@ -601,9 +607,8 @@ impl Calculator {
         self.update_usb_inputs();
         if let Some(wake) = standby_wake {
             self.power.restore_standby_wake(wake);
-        } else {
-            self.release_keys();
         }
+        self.standby_outputs_released = false;
         self.boot_mode = mode;
         if running {
             self.engine.run(remaining)?;
@@ -622,6 +627,7 @@ impl Calculator {
         let delay = self.engine.tick();
         let remaining = self.engine.remaining_steps();
         if !self.apply_firmware_reset() {
+            self.enter_standby();
             return delay;
         }
         if was_running
@@ -652,12 +658,36 @@ impl Calculator {
             .expect("NumWorks RCC is mapped")
     }
 
-    pub fn key(&mut self, key: Key, pressed: bool) {
-        let standby = self.engine.cpu().is_waiting_for_interrupt_or_event()
+    /// Whether the core is in system Standby: asleep with SLEEPDEEP set,
+    /// every domain programmed to power down and no wake-up flag pending.
+    fn in_standby(&self) -> bool {
+        self.engine.cpu().is_waiting_for_interrupt_or_event()
             && self.power.system_standby_armed()
             && self
                 .read_memory(0xe000_ed10, Width::Word)
-                .is_ok_and(|scr| scr & (1 << 2) != 0);
+                .is_ok_and(|scr| scr & (1 << 2) != 0)
+    }
+
+    /// Standby removes power from the D1, D2 and D3 domains and leaves every
+    /// GPIO high impedance, so the board stops driving the backlight enable,
+    /// the exam LED and the LCD control lines. The rest of the chip state is
+    /// discarded by the wake-up reset.
+    fn enter_standby(&mut self) {
+        if !self.in_standby() {
+            self.standby_outputs_released = false;
+            return;
+        }
+        if self.standby_outputs_released {
+            return;
+        }
+        for port in "ABCDEFGHJK".chars() {
+            let _ = self.engine.bus_mut().reset_device(&format!("GPIO{port}"));
+        }
+        self.standby_outputs_released = true;
+    }
+
+    pub fn key(&mut self, key: Key, pressed: bool) {
+        let standby = self.in_standby();
         self.keyboard.lock().unwrap().press(key, pressed);
         if standby
             && let Some(wake) = self.power.standby_pin_wake()

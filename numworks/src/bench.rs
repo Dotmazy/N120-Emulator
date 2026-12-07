@@ -171,12 +171,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
         windows.push(Window {
             host,
             guest: (calc.cycles() - start.1) as f64 / board_hz,
-            instructions: calc.engine().executed() - start.2,
+            instructions: executed_since(&calc, start.2),
         });
     }
     let host = measure_start.elapsed().as_secs_f64();
     let guest = (calc.cycles() - origin) as f64 / board_hz;
-    let instructions = calc.engine().executed() - first_instructions;
+    let instructions = executed_since(&calc, first_instructions);
     let core_hz = calc.core_clock_hz().map_or(1.0, f64::from);
     println!(
         "measured: {guest:.2} guest s in {host:.2} host s | speed x{:.3} | {:.1} M instr/s | {:.2} instructions per core cycle | {} key presses",
@@ -299,6 +299,11 @@ impl Schedule {
             start + self.period
         }
     }
+}
+
+fn executed_since(calc: &Calculator, start: u64) -> u64 {
+    let executed = calc.engine().executed();
+    executed.checked_sub(start).unwrap_or(executed)
 }
 
 fn advance(calc: &mut Calculator, ticks: u64) -> Result<(), Box<dyn Error>> {

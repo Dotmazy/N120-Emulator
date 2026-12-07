@@ -998,6 +998,21 @@ impl Bus {
         Ok(())
     }
 
+    /// Return one mapped device to its reset state, as when its power domain
+    /// is switched off, without touching the rest of the bus.
+    pub fn reset_device(&mut self, name: &str) -> Result<(), MemoryError> {
+        let target = self
+            .mappings
+            .iter()
+            .find(|mapping| mapping.name == name)
+            .map(|mapping| mapping.target);
+        let Some(Target::Device { index, .. }) = target else {
+            return Err(MemoryError(format!("no mapped device named {name}")));
+        };
+        self.devices[index].reset();
+        Ok(())
+    }
+
     /// Route writes to a read-only Flash window through an existing MMIO controller.
     /// The backing bytes and mapping remain part of the normal bus snapshot.
     pub fn link_storage_controller(
