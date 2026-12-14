@@ -27,6 +27,10 @@ const CLEAR_NAK: u32 = 1 << 26;
 const STALL: u32 = 1 << 21;
 const NAK_STATUS: u32 = 1 << 17;
 const DISCONNECT: u32 = 1 << 1;
+const CORE_ID: u32 = 0x0000_2300;
+const GLOBAL_OUT_NAK_STATUS: u32 = 1 << 3;
+const SET_GLOBAL_OUT_NAK: u32 = 1 << 9;
+const CLEAR_GLOBAL_OUT_NAK: u32 = 1 << 10;
 const COMPLETE: u32 = 1;
 const ENDPOINT_DISABLED: u32 = 1 << 1;
 const SETUP_DONE: u32 = 1 << 3;
@@ -669,6 +673,7 @@ impl Device for Usb {
                 }
             } // Internal full-speed PHY.
             0x818 => usb.active_endpoints(),
+            0x3c => usb.regs.values.get(&0x3c).copied().unwrap_or(CORE_ID),
             _ => usb.value(offset),
         }
     }
@@ -676,7 +681,17 @@ impl Device for Usb {
     fn write(&mut self, offset: u32, value: u32, mask: u32) {
         let mut usb = self.0.lock().unwrap();
         let bits = value & mask;
-        let merged = (usb.value(offset) & !mask) | bits;
+        let mut merged = (usb.value(offset) & !mask) | bits;
+        if offset == 0x804 {
+            // DCTL.SGONAK/CGONAK set and clear the global OUT NAK, which GONSTS reports at once.
+            merged &= !(SET_GLOBAL_OUT_NAK | CLEAR_GLOBAL_OUT_NAK);
+            if bits & SET_GLOBAL_OUT_NAK != 0 {
+                merged |= GLOBAL_OUT_NAK_STATUS;
+            }
+            if bits & CLEAR_GLOBAL_OUT_NAK != 0 {
+                merged &= !GLOBAL_OUT_NAK_STATUS;
+            }
+        }
         if usb.trace_registers
             && matches!(
                 offset,

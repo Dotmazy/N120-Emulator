@@ -64,16 +64,63 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         let mut images = Firmware {
             slot_a: read_image(Path::new(&external), 8 * 1024 * 1024)?,
+            keyboard_revision: match std::env::var("N120_USBIP_KEYBOARD").as_deref() {
+                Ok("auto") | Err(std::env::VarError::NotPresent) => {
+                    numworks::KeyboardRevision::Auto
+                }
+                Ok("original") => numworks::KeyboardRevision::Original,
+                Ok("revised") => numworks::KeyboardRevision::Revised,
+                _ => return Err("N120_USBIP_KEYBOARD must be auto, original, or revised".into()),
+            },
             ..Firmware::default()
         };
         read_internal(Path::new(&internal), &mut images)?;
         let mut calc = Calculator::boot(&images)?;
         let mut server = usb_ip::UsbIp::start(port)?;
-        calc.set_speed(0);
+        match std::env::var("N120_USBIP_SPEED").as_deref() {
+            Ok("unlimited") | Err(std::env::VarError::NotPresent) => calc.set_speed(0),
+            Ok(speed) => calc.set_virtual_speed(speed.parse()?)?,
+            Err(error) => return Err(error.clone().into()),
+        }
         calc.run(None)?;
         println!("USB/IP listening on {} (bus 1-1)", server.address);
+        let keys = std::env::var("N120_USBIP_KEYS").unwrap_or_default();
+        let mut keys = keys
+            .split_whitespace()
+            .map(|key| {
+                key.parse::<u8>()
+                    .ok()
+                    .and_then(numworks::Key::new)
+                    .ok_or("invalid key in N120_USBIP_KEYS")
+            })
+            .collect::<Result<std::collections::VecDeque<_>, _>>()?;
+        let snapshot = std::env::var_os("N120_USBIP_SNAPSHOT");
+        let started = std::time::Instant::now();
+        let (mut next_key, mut held, mut next_snapshot) = (1.0, None, 1.0);
         let mut previous = (false, None);
         loop {
+            let elapsed = started.elapsed().as_secs_f64();
+            if let Some(key) = held.filter(|_| elapsed >= next_key - 0.8) {
+                calc.key(key, false);
+                held = None;
+            }
+            if elapsed >= next_key {
+                if let Some(key) = keys.pop_front() {
+                    if key.index() != 7 {
+                        calc.key(key, true);
+                        held = Some(key);
+                    }
+                }
+                next_key += 1.0;
+            }
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
+            if let Some(path) = snapshot.as_ref().filter(|_| elapsed >= next_snapshot) {
+                let mut pixels = Vec::new();
+                if calc.frame(None, &mut pixels).is_some() {
+                    capture::save_lcd_png(Path::new(path), &pixels)?;
+                }
+                next_snapshot += 1.0;
+            }
             server.service(&mut calc);
             if let Some(delay) = calc.tick() {
                 if !delay.is_zero() {

@@ -256,8 +256,11 @@ fn run_for_cycles(
             if let Some(error) = calc.engine().lock_up() {
                 return Err(error.to_string().into());
             }
+            let registers = calc.engine().cpu().registers();
             return Err(format!(
-                "execution stopped during keyboard replay: {}",
+                "execution stopped during keyboard replay at PC {:#010x} (LR {:#010x}): {}",
+                calc.engine().cpu().pc(),
+                registers[14],
                 calc.status()
             )
             .into());

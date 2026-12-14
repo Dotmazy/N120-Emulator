@@ -908,6 +908,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn otg_core_id_is_the_stm32h7_one() {
+        let mut internal = Vec::new();
+        internal.extend_from_slice(&0x2405_0000u32.to_le_bytes());
+        internal.extend_from_slice(&0x0800_0009u32.to_le_bytes());
+        internal.extend_from_slice(&0xe7feu16.to_le_bytes());
+        let calc = Calculator::boot(&numworks::Firmware {
+            internal,
+            ..Default::default()
+        })
+        .unwrap();
+        let width = stm32_emulator::Width::Word;
+        assert_eq!(calc.read_memory(0x4004_003c, width).unwrap(), 0x2300);
+    }
+
+    #[test]
     fn reset_invalidates_queued_usb_commands() {
         let mut internal = Vec::new();
         internal.extend_from_slice(&0x2405_0000u32.to_le_bytes());
