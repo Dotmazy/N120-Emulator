@@ -842,6 +842,13 @@ impl Bus {
         result
     }
 
+    pub(crate) fn default_map<R>(&mut self, access: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.core.take();
+        let result = access(self);
+        self.set_core(saved);
+        result
+    }
+
     pub(crate) fn undefined_instruction_exception(
         &self,
         active: u16,

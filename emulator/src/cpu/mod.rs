@@ -1196,7 +1196,9 @@ impl Cpu {
         vectors: u32,
         number: u16,
     ) -> Result<(), CpuError> {
-        let target = bus.read(vectors.wrapping_add(u32::from(number) * 4), Width::Word)?;
+        // Vector table reads use the default memory map, never the MPU.
+        let target =
+            bus.default_map(|bus| bus.read(vectors.wrapping_add(u32::from(number) * 4), Width::Word))?;
         if target & 1 == 0 {
             return Err(CpuError::InvalidThumbTarget(target));
         }
